@@ -33,7 +33,7 @@ void DiagExpectConstExpr(DiagnosticEngine& diag, const Expr& expr, bool isWeak)
         builder.AddNote("cannot jump to non-constant context from a constant context");
     } else if (auto tryExpr = DynamicCast<const TryExpr*>(&expr); tryExpr && tryExpr->isDesugaredFromTryWithResources) {
         builder.AddNote("try-with-resources expressions are not constant");
-    } else if (Ty::IsTyCorrect(expr.GetTy()) && expr.GetTy()->IsStructArray() &&
+    } else if (expr.GetTy().IsCorrect() && expr.GetTy()->IsStructArray() &&
         (expr.astKind == ASTKind::LIT_CONST_EXPR || expr.astKind == ASTKind::ARRAY_LIT)) {
         CJC_ASSERT(!expr.GetTy()->typeArgs.empty() && expr.GetTy()->typeArgs.front());
         mainHint = "expressions of type 'Array' are not constant";
@@ -44,6 +44,12 @@ void DiagExpectConstExpr(DiagnosticEngine& diag, const Expr& expr, bool isWeak)
         }
     }
     builder.AddMainHintArguments(mainHint);
+}
+
+void DiagExternConversionInConstCode(DiagnosticEngine& diag, const Node& node, const Ty& from, const Ty& to)
+{
+    auto builder = diag.DiagnoseRefactor(DiagKindRefactor::sema_extern_conversion_in_const, node);
+    builder.AddMainHintArguments(from.String(), to.String());
 }
 
 void DiagDefineVarInConstFunction(DiagnosticEngine& diag, const VarDeclAbstract& vda)
@@ -112,7 +118,7 @@ bool HasAnnotationDeclTarget(const Annotation& anno)
 bool IsStringBinaryExpr(const Expr& expr)
 {
     CJC_NULLPTR_CHECK(expr.desugarExpr);
-    if (!Ty::IsTyCorrect(expr.GetTy()) || expr.astKind != ASTKind::BINARY_EXPR ||
+    if (!expr.GetTy().IsCorrect() || expr.astKind != ASTKind::BINARY_EXPR ||
         expr.desugarExpr->astKind != ASTKind::CALL_EXPR) {
         return false;
     }
@@ -123,7 +129,7 @@ bool IsStringBinaryExpr(const Expr& expr)
     }
     auto& baseExpr = StaticCast<const MemberAccess&>(*ce.baseFunc).baseExpr;
     CJC_NULLPTR_CHECK(baseExpr);
-    if (!Ty::IsTyCorrect(baseExpr->GetTy()) || !baseExpr->GetTy()->IsString()) {
+    if (!baseExpr->GetTy().IsCorrect() || !baseExpr->GetTy()->IsString()) {
         return false;
     }
     auto baseFuncTarget = ce.baseFunc->GetTarget();
@@ -167,7 +173,8 @@ bool IsConstSafe(Decl& decl)
 
 class ConstEvaluationChecker {
 public:
-    ConstEvaluationChecker(DiagnosticEngine& diag, Package& pkg) : diag(diag), pkg(pkg)
+    ConstEvaluationChecker(DiagnosticEngine& diag, Package& pkg, TypeManager& typeManager)
+        : diag(diag), pkg(pkg), typeManager(typeManager)
     {
     }
 
@@ -239,6 +246,42 @@ private:
         return res;
     }
 
+    // Dynamic operations on Extern<T> and implicit conversions to Extern<T> are desugared after this check into calls
+    // to static functions of T, which are not 'const'. A converted value keeps its own type, so a conversion is found
+    // by the same checks as in the desugaring: each one compares a value with the type expected for it.
+    bool ChkNotDynamicExtern(const Expr& expr)
+    {
+        if (TypeCheckUtil::IsDynamicExternOperation(expr)) {
+            diag.DiagnoseRefactor(DiagKindRefactor::sema_extern_operation_in_const, expr);
+            return false;
+        }
+        return true;
+    }
+
+    bool ChkNoExternConversion(const Expr& value, ModalTy expected)
+    {
+        if (!expected || !value.GetTy() ||
+            !TypeCheckUtil::NeedExternConversion(typeManager, *value.GetTy(), *expected)) {
+            return true;
+        }
+        DiagExternConversionInConstCode(diag, value, *value.GetTy(), *expected);
+        return false;
+    }
+
+    // The value of an empty block or of a block ending with a declaration is the unit value.
+    bool ChkNoExternConversion(const Block& block, ModalTy expected)
+    {
+        if (auto last = DynamicCast<const Expr*>(block.GetLastExprOrDecl())) {
+            return ChkNoExternConversion(*last, expected);
+        }
+        auto unitTy = TypeManager::GetPrimitiveTy(TypeKind::TYPE_UNIT);
+        if (!expected || !TypeCheckUtil::NeedExternConversion(typeManager, *unitTy, *expected)) {
+            return true;
+        }
+        DiagExternConversionInConstCode(diag, block, *unitTy, *expected);
+        return false;
+    }
+
     // Call this function to check `Decl` if the `decl` is assumed to be `const`.
     // This function will do `const` checking even if the `Decl` is not marked as `const`.
     // For example, the `let` declarations in `const` functions
@@ -283,7 +326,8 @@ private:
         if (vd.initializer == nullptr) {
             return true;
         }
-        return ChkExpr(*vd.initializer, !vd.isConst);
+        bool res = ChkExpr(*vd.initializer, !vd.isConst);
+        return ChkNoExternConversion(*vd.initializer, vd.DataTy()) && res;
     }
 
     bool ChkVarDecl(VarDecl& vd)
@@ -332,7 +376,8 @@ private:
         for (auto& param : fb.paramLists.front()->params) {
             if (param->assignment && param->desugarDecl) {
                 // Default parameters should be `const`.
-                bool isParamConst = ChkExpr(*param->assignment, true);
+                bool isParamConst = ChkExpr(*param->assignment, true) &&
+                    ChkNoExternConversion(*param->assignment, param->DataTy());
                 param->desugarDecl->isConst = isParamConst;
                 res = isParamConst && res;
             }
@@ -341,6 +386,7 @@ private:
         // The correctness of the imported function was checked in the package that defines the function.
         if (fb.body) {
             res = ChkBlock(*fb.body, true) && res;
+            res = ChkNoExternConversion(*fb.body, TypeCheckUtil::GetReturnTy(fb)) && res;
         }
         return res;
     }
@@ -383,6 +429,7 @@ private:
                 ((hasStaticConstInit && vda->TestAttr(Attribute::STATIC)) ||
                     (hasNonStaticConstInit && !vda->TestAttr(Attribute::STATIC)))) {
                 res = ChkExpr(*vda->initializer, false) && res;
+                res = ChkNoExternConversion(*vda->initializer, vda->DataTy()) && res;
             }
         }
         return res;
@@ -505,6 +552,9 @@ private:
         if (expr.TestAnyAttr(Attribute::IS_BROKEN, Attribute::HAS_BROKEN)) {
             return false;
         }
+        if (!ChkNotDynamicExtern(expr)) {
+            return false;
+        }
         if (expr.desugarExpr) {
             return ChkDesugarExpr(expr, isWeak);
         }
@@ -535,8 +585,10 @@ private:
         }
         // 1) array[0]++ is desugared to call
         // 2) binary/unary operator call is desuguared to call
+        // 3) 'x |> e' is desugared to 'e(x)', a dynamic call if 'e' is an Extern<T> value
         if (expr.desugarExpr->astKind == ASTKind::CALL_EXPR) {
-            return ChkCallExpr(StaticCast<CallExpr>(*expr.desugarExpr), isWeak);
+            return ChkNotDynamicExtern(*expr.desugarExpr) &&
+                ChkCallExpr(StaticCast<CallExpr>(*expr.desugarExpr), isWeak);
         }
         // multiple assignement expr is expanded into a block of multiple expressions
         if (expr.astKind == ASTKind::ASSIGN_EXPR) {
@@ -570,7 +622,7 @@ private:
 
     bool ChkLitConstExpr(const LitConstExpr& le)
     {
-        if (!Ty::IsTyCorrect(le.GetTy())) {
+        if (!le.GetTy().IsCorrect()) {
             return false;
         }
         if (le.GetTy()->IsStructArray()) {
@@ -619,12 +671,29 @@ private:
             DiagExpectConstExpr(diag, ret, isWeak);
             return false;
         }
-        return ChkInnerExpr(ret, isWeak);
+        bool res = ChkInnerExpr(ret, isWeak);
+        if (ret.refFuncBody) {
+            res = ChkNoExternConversion(*ret.expr, TypeCheckUtil::GetReturnTy(*ret.refFuncBody)) && res;
+        }
+        return res;
+    }
+
+    bool ChkTupleLit(const TupleLit& tl, bool isWeak)
+    {
+        bool res = ChkChildren(tl, isWeak);
+        auto ty = tl.GetTy();
+        if (!Ty::IsTyCorrect(ty) || !ty->IsTuple()) {
+            return res;
+        }
+        for (size_t i = 0; i < tl.children.size() && i < ty->typeArgs.size(); ++i) {
+            res = ChkNoExternConversion(*tl.children[i], ty->typeArgs[i]) && res;
+        }
+        return res;
     }
 
     bool ChkArrayLit(const ArrayLit& al, bool isWeak)
     {
-        if (!Ty::IsTyCorrect(al.GetTy())) {
+        if (!al.GetTy().IsCorrect()) {
             return false;
         }
         if (al.GetTy()->IsStructArray()) {
@@ -687,6 +756,28 @@ private:
             CJC_NULLPTR_CHECK(arg->expr);
             res = ChkExpr(*arg->expr, isWeak) && res;
         }
+        return ChkNoExternConversionInArgs(ce) && res;
+    }
+
+    bool ChkNoExternConversionInArgs(const CallExpr& ce)
+    {
+        if (!Ty::IsTyCorrect(ce.baseFunc->GetTy()) || !ce.baseFunc->GetTy()->IsFunc()) {
+            return true;
+        }
+        auto& paramTys = StaticCast<FuncTy>(ce.baseFunc->DataTy())->paramTys;
+        bool res = true;
+        auto chkArgs = [this, &paramTys, &res](const auto& args) {
+            for (size_t i = 0; i < args.size() && i < paramTys.size(); ++i) {
+                if (args[i]->expr) {
+                    res = ChkNoExternConversion(*args[i]->expr, paramTys[i]) && res;
+                }
+            }
+        };
+        if (ce.desugarArgs.has_value()) {
+            chkArgs(*ce.desugarArgs);
+        } else {
+            chkArgs(ce.args);
+        }
         return res;
     }
 
@@ -702,7 +793,17 @@ private:
         CJC_NULLPTR_CHECK(be.rightExpr);
         bool res = ChkExpr(*be.leftExpr, isWeak);
         res = ChkExpr(*be.rightExpr, isWeak) && res;
+        // 'a ?? b' is desugared after this check into a match whose 'None' branch is 'b'.
+        if (be.op == TokenKind::COALESCING) {
+            res = ChkNoExternConversion(*be.rightExpr, be.DataTy()) && res;
+        }
         return res;
+    }
+
+    bool ChkExclaveExpr(const ExclaveExpr& ee, bool isWeak)
+    {
+        CJC_NULLPTR_CHECK(ee.body);
+        return ChkBlock(*ee.body, isWeak);
     }
 
     bool ChkIfExpr(const IfExpr& ie, bool isWeak)
@@ -812,11 +913,11 @@ private:
     bool ChkSubscriptExpr(const SubscriptExpr& se, bool isWeak)
     {
         CJC_NULLPTR_CHECK(se.baseExpr);
-        if (!Ty::IsTyCorrect(se.baseExpr->GetTy())) {
+        if (!se.baseExpr->GetTy().IsCorrect()) {
             // There are semantic errors, and these errors should have been reported. Just return false.
             return false;
         }
-        if (!se.baseExpr->GetTy()->IsTuple() && !Is<VArrayTy*>(se.baseExpr->GetTy())) {
+        if (!se.baseExpr->GetTy()->IsTuple() && !Is<VArrayTy>(se.baseExpr->DataTy())) {
             DiagExpectConstExpr(diag, se, isWeak);
             return false;
         }
@@ -856,7 +957,8 @@ private:
         CJC_NULLPTR_CHECK(ae.leftValue);
         CJC_NULLPTR_CHECK(ae.rightExpr);
         if (inInit && Utils::In<Ptr<const Decl>>(ae.leftValue->GetTarget(), structOrClassMembers)) {
-            return ChkExpr(*ae.rightExpr, isWeak);
+            bool res = ChkExpr(*ae.rightExpr, isWeak);
+            return (ae.isCompound || ChkNoExternConversion(*ae.rightExpr, ae.leftValue->DataTy())) && res;
         }
         DiagExpectConstExpr(diag, ae, isWeak);
         return false;
@@ -894,7 +996,7 @@ private:
         {ASTKind::IS_EXPR, Proxy(&ConstEvaluationChecker::ChkLeftExpr<const IsExpr&>)},
         {ASTKind::AS_EXPR, Proxy(&ConstEvaluationChecker::ChkLeftExpr<const AsExpr&>)},
         {ASTKind::ARRAY_LIT, Proxy(&ConstEvaluationChecker::ChkArrayLit)},
-        {ASTKind::TUPLE_LIT, Proxy(&ConstEvaluationChecker::ChkChildren<const TupleLit&>)},
+        {ASTKind::TUPLE_LIT, Proxy(&ConstEvaluationChecker::ChkTupleLit)},
         {ASTKind::REF_EXPR, Proxy(&ConstEvaluationChecker::ChkRefExpr)},
         {ASTKind::CALL_EXPR, Proxy(&ConstEvaluationChecker::ChkCallExpr)},
         {ASTKind::BINARY_EXPR, Proxy(&ConstEvaluationChecker::ChkBinaryExpr)},
@@ -907,10 +1009,12 @@ private:
         {ASTKind::BLOCK, Proxy(&ConstEvaluationChecker::ChkBlock)},
         {ASTKind::ASSIGN_EXPR, Proxy(&ConstEvaluationChecker::ChkAssignExpr)},
         {ASTKind::INC_OR_DEC_EXPR, Proxy(&ConstEvaluationChecker::ChkIncOrDecExpr)},
+        {ASTKind::EXCLAVE_EXPR, Proxy(&ConstEvaluationChecker::ChkExclaveExpr)},
     };
 
     DiagnosticEngine& diag;
     Package& pkg;
+    TypeManager& typeManager;
     // Context states:
     std::unordered_set<Ptr<const Node>>
         inConstContext; // nodes in const contexts, contains `FuncBody`, `ReturnExpr` and `VarDeclAbstract`
@@ -923,6 +1027,6 @@ private:
 void TypeChecker::TypeCheckerImpl::CheckConstEvaluation(Package& pkg)
 {
     Utils::ProfileRecorder recorder("Post TypeCheck", "CheckConstEvaluation");
-    ConstEvaluationChecker(diag, pkg).Check();
+    ConstEvaluationChecker(diag, pkg, typeManager).Check();
 }
 } // namespace Cangjie

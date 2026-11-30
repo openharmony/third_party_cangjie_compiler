@@ -21,7 +21,7 @@ using namespace Sema::Desugar::AfterTypeCheck;
 
 void TypeChecker::TypeCheckerImpl::DesugarTokenCallExpr(ASTContext& ctx, CallExpr& ce)
 {
-    if (!Ty::IsTyCorrect(ce.GetTy()) || ce.desugarExpr != nullptr || ce.sugarKind == Expr::SugarKind::TOKEN_CALL) {
+    if (!ce.GetTy().IsCorrect() || ce.desugarExpr != nullptr || ce.sugarKind == Expr::SugarKind::TOKEN_CALL) {
         return;
     }
     if (!ce.baseFunc || ce.baseFunc->astKind != ASTKind::REF_EXPR) {
@@ -36,7 +36,7 @@ void TypeChecker::TypeCheckerImpl::DesugarTokenCallExpr(ASTContext& ctx, CallExp
     std::vector<OwnedPtr<FuncArg>> args;
     auto uint32Ty = TypeManager::GetPrimitiveTy(TypeKind::TYPE_UINT32);
     auto int32Ty = TypeManager::GetPrimitiveTy(TypeKind::TYPE_INT32);
-    auto fileID = CreateLitConstExpr(LitConstKind::INTEGER, std::to_string(ce.begin.fileID), uint32Ty);
+    auto fileID = CreateLitConstExpr(LitConstKind::INTEGER, std::to_string(ce.begin.fileID), ModalTy{uint32Ty});
     // the `sugarKind` is also cloned, to prevent infinite loop in Walker
     // COMPILE_ADD attribute is not sufficent in this scenario
     auto newCe = CreateCallExpr(
@@ -44,9 +44,9 @@ void TypeChecker::TypeCheckerImpl::DesugarTokenCallExpr(ASTContext& ctx, CallExp
     newCe->sugarKind = Expr::SugarKind::TOKEN_CALL;
     args.emplace_back(CreateFuncArg(std::move(newCe)));
     args.emplace_back(CreateFuncArg(std::move(fileID)));
-    auto line = CreateLitConstExpr(LitConstKind::INTEGER, std::to_string(ce.begin.line), int32Ty);
+    auto line = CreateLitConstExpr(LitConstKind::INTEGER, std::to_string(ce.begin.line), ModalTy{int32Ty});
     args.emplace_back(CreateFuncArg(std::move(line)));
-    auto column = CreateLitConstExpr(LitConstKind::INTEGER, std::to_string(ce.begin.column), int32Ty);
+    auto column = CreateLitConstExpr(LitConstKind::INTEGER, std::to_string(ce.begin.column), ModalTy{int32Ty});
     args.emplace_back(CreateFuncArg(std::move(column)));
     auto refreshExpr = CreateRefExprInAST("refreshPos");
     refreshExpr->begin = ce.begin;
@@ -64,9 +64,29 @@ void DesugarComparableIntrinsic(AST::CallExpr& expr, TokenKind op)
 {
     CJC_ASSERT(expr.desugarExpr == nullptr && expr.args.size() == 2); // compare intrinsic has exactly 2 args
     auto binExpr = CreateBinaryExpr(std::move(expr.args[0]->expr), std::move(expr.args[1]->expr), op);
-    binExpr->SetTy(TypeManager::GetPrimitiveTy(TypeKind::TYPE_BOOLEAN));
+    binExpr->SetTy(ModalTy{TypeManager::GetPrimitiveTy(TypeKind::TYPE_BOOLEAN)});
     CopyBasicInfo(&expr, binExpr);
     expr.desugarExpr = std::move(binExpr);
+}
+
+/**
+ * Desugar getExtern(e) into e.payload and setExtern(e, v) into e.payload = v. The member access is bound to the payload
+ * declaration of Extern<T>, so it is not a dynamic Extern operation.
+ */
+void DesugarExternPayloadIntrinsic(AST::CallExpr& expr, bool isSet)
+{
+    CJC_ASSERT(expr.desugarExpr == nullptr && expr.args.size() == (isSet ? 2U : 1U));
+    auto payload = CreateMemberAccess(std::move(expr.args[0]->expr), STD_LIB_EXTERN_PAYLOAD);
+    CJC_NULLPTR_CHECK(payload->target);
+    CopyBasicInfo(&expr, payload);
+    if (!isSet) {
+        expr.desugarExpr = std::move(payload);
+        return;
+    }
+    payload->EnableAttr(Attribute::LEFT_VALUE);
+    auto assign = CreateAssignExpr(std::move(payload), std::move(expr.args[1]->expr), expr.GetTy());
+    CopyBasicInfo(&expr, assign);
+    expr.desugarExpr = std::move(assign);
 }
 
 void DesugarIntrinsicCallExpr(AST::CallExpr& expr)
@@ -91,6 +111,11 @@ void DesugarIntrinsicCallExpr(AST::CallExpr& expr)
     
     // Find tokenkind type of the intrinsic function by package name and function name of the intrinsic function.
     std::string identfifier = target->identifier;
+    if (packageName == CORE_PACKAGE_NAME &&
+        (identfifier == STD_LIB_GET_EXTERN || identfifier == STD_LIB_SET_EXTERN)) {
+        DesugarExternPayloadIntrinsic(expr, identfifier == STD_LIB_SET_EXTERN);
+        return;
+    }
     TokenKind op = TokenKind::ILLEGAL;
     auto it = semaPackageMap.find(packageName);
     if (it == semaPackageMap.end() || it->second.find(identfifier) == it->second.end()) {

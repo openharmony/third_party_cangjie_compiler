@@ -47,8 +47,7 @@ MPTypeCheckerImpl::MPTypeCheckerImpl(const CompilerInstance& ci)
 }
 
 namespace {
-std::string GetTypeNameFromTy(
-    const Ptr<Ty>& ty, bool forCJMPMatch, const std::unordered_map<Ptr<Ty>, unsigned>& genericIdx)
+std::string GetTypeNameFromTy(ModalTy ty, bool forCJMPMatch, const std::unordered_map<ModalTy, unsigned>& genericIdx)
 {
     CJC_ASSERT(Ty::IsTyCorrect(ty.get()));
     if (ty->IsPrimitive()) {
@@ -95,7 +94,7 @@ std::string GetTypeNameFromTy(
 }
 
 std::string CalculatedGenericConstraintsStr(const std::vector<OwnedPtr<GenericConstraint>>& genericConstraints,
-    const std::unordered_map<Ptr<Ty>, unsigned>& genericIdx)
+    const std::unordered_map<ModalTy, unsigned>& genericIdx)
 {
     std::string ret;
 
@@ -148,8 +147,8 @@ void DiagNotMatchedDecl(DiagnosticEngine &diag, const AST::Decl& decl, const std
         } else if (decl.astKind == ASTKind::EXTEND_DECL) {
             auto& ed = StaticCast<const ExtendDecl&>(decl);
             info = DeclKindToString(decl) + " '" +
-                (Ty::IsTyCorrect(ed.GetTy().get()) ? GetTypeNameFromTy(ed.extendedType->GetTy().get(), false, {})
-                                                   : decl.identifier.GetRawText()) +
+                (ed.GetTy().IsCorrect() ? GetTypeNameFromTy(ed.extendedType->GetTy(), false, {})
+                    : decl.identifier.GetRawText()) +
                 "'";
         } else {
             info = DeclKindToString(decl) + " '" + decl.identifier.GetRawText() + "'";
@@ -179,6 +178,20 @@ bool MatchNominativeDecl(DiagnosticEngine &diag, Decl &commonDecl, Decl& specifi
     if (commonDecl.astKind != specificDecl.astKind) {
         diag.DiagnoseRefactor(DiagKindRefactor::specific_has_different_kind,
             specificDecl, DeclKindToString(specificDecl), DeclKindToString(commonDecl));
+        return false;
+    }
+
+    // Validate the parameter count before merging members or mapping their types.
+    auto commonGenericsCount = commonDecl.GetGenericsCount();
+    auto specificGenericsCount = specificDecl.GetGenericsCount();
+    if (commonGenericsCount != specificGenericsCount) {
+        diag.DiagnoseRefactor(DiagKindRefactor::sema_generic_member_type_argument_different,
+            specificDecl, MakeRange(specificDecl.identifier), "'specific' " + DeclKindToString(specificDecl),
+            specificDecl.identifier.GetRawText(), std::to_string(specificGenericsCount),
+            "its 'common' declaration", std::to_string(commonGenericsCount))
+            .AddNote(commonDecl, MakeRange(commonDecl.identifier), "'common' declaration is here");
+        commonDecl.EnableAttr(Attribute::IS_BROKEN);
+        specificDecl.EnableAttr(Attribute::IS_BROKEN);
         return false;
     }
 
@@ -320,10 +333,7 @@ void MPTypeCheckerImpl::MergeCJMPNominalsExceptExtension(Package& pkg)
         if (decl->IsNominalDecl() && decl->astKind != ASTKind::EXTEND_DECL) {
             if (auto it = matchedDecls.find(decl->identifier); it != matchedDecls.end()) {
                 auto matchedDecl = it->second;
-                bool hasGenericMismatch =
-                    (decl->generic && !matchedDecl->generic) || (!decl->generic && matchedDecl->generic);
-                if (hasGenericMismatch) {
-                } else if (decl->TestAttr(Attribute::SPECIFIC) && matchedDecl->TestAttr(Attribute::COMMON)) {
+                if (decl->TestAttr(Attribute::SPECIFIC) && matchedDecl->TestAttr(Attribute::COMMON)) {
                     MergeCommonIntoSpecific(diag, *matchedDecl, *decl);
                 } else if (decl->TestAttr(Attribute::COMMON) && matchedDecl->TestAttr(Attribute::SPECIFIC)) {
                     MergeCommonIntoSpecific(diag, *decl, *matchedDecl);
@@ -372,13 +382,20 @@ void UpdateDeclMap(DiagnosticEngine& diag, ASTContext& ctx, Ptr<ExtendDecl>& ed)
 
         std::string scopeName = ScopeManagerApi::GetScopeNameWithoutTail(sym->scopeName);
         auto names = std::make_pair(sym->name, scopeName);
-        if (sym->astKind == ASTKind::PROP_DECL) { // Function redefinition will not be checked in this phase.
-            if (auto found = ctx.GetDeclsByName(names); !found.empty()) {
+        // Same-modal prop redefinition; different modal is overload. Common/specific pairs match later.
+        if (sym->astKind == ASTKind::PROP_DECL) {
+            auto& curProp = StaticCast<PropDecl>(*sym->node);
+            for (auto foundDecl : ctx.GetDeclsByName(names)) {
+                auto otherProp = DynamicCast<PropDecl>(foundDecl);
+                if (!otherProp || curProp.TyMode() != otherProp->TyMode()) {
+                    continue;
+                }
                 bool multiPlat =
-                    (sym->node->TestAttr(Attribute::COMMON) && found.front()->TestAttr(Attribute::SPECIFIC)) ||
-                    (sym->node->TestAttr(Attribute::SPECIFIC) && found.front()->TestAttr(Attribute::COMMON));
+                    (curProp.TestAttr(Attribute::COMMON) && otherProp->TestAttr(Attribute::SPECIFIC)) ||
+                    (curProp.TestAttr(Attribute::SPECIFIC) && otherProp->TestAttr(Attribute::COMMON));
                 if (!multiPlat) {
-                    Sema::DiagRedefinitionWithFoundNode(diag, StaticCast<Decl>(*sym->node), *found.front());
+                    Sema::DiagRedefinitionWithFoundNode(diag, curProp, *otherProp);
+                    break;
                 }
             }
         }
@@ -393,11 +410,11 @@ void MPTypeCheckerImpl::MergeCJMPExtensions(CompilerInstance& ci, ScopeManager& 
     std::unordered_map<std::string, Ptr<ExtendDecl>> specificExtendDecls;
     std::unordered_map<std::string, std::set<Ptr<ExtendDecl>>> commonExtendDecls;
     for (auto ed : extends) {
-        if (!Ty::IsTyCorrect(ed->GetTy().get()) || !ed->TestAnyAttr(Attribute::COMMON, Attribute::SPECIFIC)) {
+        if (!ed->GetTy().IsCorrect() || !ed->TestAnyAttr(Attribute::COMMON, Attribute::SPECIFIC)) {
             continue;
         }
 
-        std::unordered_map<Ptr<Ty>, unsigned> genericIdx;
+        std::unordered_map<ModalTy, unsigned> genericIdx;
         if (ed->generic) {
             for (unsigned idx = 0; idx < ed->generic->typeParameters.size(); ++idx) {
                 genericIdx.emplace(ed->generic->typeParameters[idx]->GetTy(), idx);
@@ -537,13 +554,13 @@ void MPTypeCheckerImpl::RemoveCommonCandidatesIfHasSpecific(std::vector<Ptr<Func
     });
 }
 
-static Ptr<Ty> CheckFuncReturnType(Ptr<Ty> ty)
+static ModalTy CheckFuncReturnType(ModalTy ty)
 {
     CJC_ASSERT_WITH_MSG(!!ty, "Function should be already resolved");
     CJC_ASSERT_WITH_MSG(ty->IsFunc(), "Function's type should be a FuncTy");
-    auto retTy = StaticCast<FuncTy>(ty)->retTy;
-
-    CJC_ASSERT_WITH_MSG(retTy && !Ty::IsInitialTy(retTy), "Function's return type should be already resolved");
+    auto retTy = StaticCast<FuncTy>(ty.Ty())->retTy;
+    CJC_ASSERT_WITH_MSG(
+        retTy && !Ty::IsInitialTy(retTy.Ty()), "Function's return type should be already resolved");
     return retTy;
 }
 
@@ -575,10 +592,10 @@ void MPTypeCheckerImpl::CheckMatchedFunctionReturnTypes(FuncDecl& specificFunc, 
 
 void MPTypeCheckerImpl::CheckMatchedVariableTypes(AST::VarDecl& specificVar, AST::VarDecl& commonVar)
 {
-    CJC_ASSERT_WITH_MSG(
-        commonVar.GetTy() && !Ty::IsInitialTy(commonVar.GetTy()), "Common variable type must be already resolved");
+    CJC_ASSERT_WITH_MSG(commonVar.GetTy() && !Ty::IsInitialTy(commonVar.DataTy()),
+        "Common variable type must be already resolved");
 
-    if (!specificVar.GetTy() || Ty::IsInitialTy(specificVar.GetTy())) {
+    if (!specificVar.GetTy() || Ty::IsInitialTy(specificVar.DataTy())) {
         // this should already be reported as parse_expected_one_of_type_or_initializer
         // here we skip it
         return;
@@ -784,6 +801,9 @@ void CollectDecl(
 void CollectCJMPDecls(Package& pkg, std::vector<Ptr<Decl>>& commonDecls, std::vector<Ptr<Decl>>& specificDecls)
 {
     std::function<VisitAction(Ptr<Node>)> visitor = [&commonDecls, &specificDecls](const Ptr<Node> &node) {
+        if (node->IsDecl() && node->TestAttr(Attribute::IS_BROKEN)) {
+            return VisitAction::SKIP_CHILDREN;
+        }
         if (node->IsDecl() && node->astKind != ASTKind::PRIMARY_CTOR_DECL) {
             CollectDecl(StaticAs<ASTKind::DECL>(node), commonDecls, specificDecls);
         }
@@ -856,7 +876,7 @@ bool NeedToReportMissingBody(const Decl& common, const Decl& specific)
 
 // PostTypeCheck for CJMP
 bool MPTypeCheckerImpl::MatchCJMPDeclAttrs(
-    const std::vector<Attribute>& attrs, const Decl& common, const Decl& specific) const
+    const std::vector<Attribute>& attrs, Decl& common, Decl& specific) const
 {
     for (auto attr : attrs) {
         if (common.TestAttr(attr) != specific.TestAttr(attr)) {
@@ -887,9 +907,11 @@ bool MPTypeCheckerImpl::MatchCJMPDeclAttrs(
                 if (common.TestAttr(attr)) {
                     diag.DiagnoseRefactor(DiagKindRefactor::sema_property_have_same_declaration_in_inherit_mut,
                         specific, specific.identifier.Val());
+                    specific.EnableAttr(Attribute::HAS_BROKEN);
                 } else {
                     diag.DiagnoseRefactor(DiagKindRefactor::sema_property_have_same_declaration_in_inherit_immut,
                         common, common.identifier.Val());
+                    common.EnableAttr(Attribute::HAS_BROKEN);
                 }
             } else if (common.astKind == ASTKind::CLASS_DECL && (attr == Attribute::SEALED || attr == Attribute::OPEN) &&
                 // Keep silent due to overloaded common funcs.
@@ -917,7 +939,7 @@ void MPTypeCheckerImpl::CheckCommonSpecificGenericMatch(const AST::Decl& specifi
     CheckGenericTypeBoundsMapped(commonDecl, specificDecl, parentBounds, childBounds, diag, typeManager);
 }
 
-bool MPTypeCheckerImpl::MatchCommonNominalDeclWithSpecific(const InheritableDecl& commonDecl)
+bool MPTypeCheckerImpl::MatchCommonNominalDeclWithSpecific(InheritableDecl& commonDecl)
 {
     auto specificDecl = commonDecl.specificImplementation;
     if (!specificDecl) {
@@ -952,7 +974,7 @@ bool MPTypeCheckerImpl::MatchCommonNominalDeclWithSpecific(const InheritableDecl
     bool match = false;
     for (auto& comSupInter : comSupInters) {
         for (auto& platSupInter : platSupInters) {
-            if (typeManager.IsTyEqual(comSupInter, platSupInter)) {
+            if (typeManager.IsTyEqual(DataTy{comSupInter}, DataTy{platSupInter})) {
                 match = true;
                 break;
             }
@@ -1067,8 +1089,12 @@ bool MPTypeCheckerImpl::MatchCJMPProp(PropDecl& specificProp, PropDecl& commonPr
     if (!IsCJMPDeclMatchable(specificProp, commonProp)) {
         return false;
     }
-    if (!typeManager.IsTyEqual(specificProp.GetTy(), commonProp.GetTy())) {
+    if (specificProp.TyMode() != commonProp.TyMode()) {
+        return false;
+    }
+    if (!typeManager.IsTyEqual(specificProp.DataTy(), commonProp.DataTy())) {
         diag.DiagnoseRefactor(DiagKindRefactor::sema_specific_has_different_type, specificProp, "property");
+        return false;
     }
     bool ret = TrySetSpecificImpl(specificProp, commonProp, "property " + specificProp.identifier);
     if (ret && !specificProp.getters.empty() && !commonProp.getters.empty()) {
@@ -1133,7 +1159,7 @@ bool MPTypeCheckerImpl::MatchCJMPVar(VarDecl& specificVar, VarDecl& commonVar)
         }
     }
     auto pType = specificVar.GetTy();
-    if (!typeManager.IsTyEqual(cType, pType) && !Ty::IsInitialTy(pType)) {
+    if (!typeManager.IsTyEqual(cType, pType) && !Ty::IsInitialTy(Ptr<const Ty>(pType.Ty()))) {
         // if the specific type is initial then the check will be restarted after the type get resolved
         // so we can suppress the check for now
         auto specificKind = specificVar.isVar ? "var" : "let";
@@ -1232,7 +1258,7 @@ bool MPTypeCheckerImpl::MatchSpecificDeclWithCommonDecls(
 // if there are same-named private functions declared, a clash is reported
 void MPTypeCheckerImpl::CheckCommonExtensions(std::vector<Ptr<Decl>>& commonDecls)
 {
-    std::map<Ptr<Ty>, std::set<std::string>> privateFunctionsOfExtensions;
+    std::map<ModalTy, std::set<std::string>> privateFunctionsOfExtensions;
     for (auto decl : commonDecls) {
         if (decl->astKind != ASTKind::EXTEND_DECL) {
             continue;
@@ -1372,24 +1398,28 @@ void MPTypeCheckerImpl::MatchSpecificWithCommon(Package& pkg)
 void MPTypeCheckerImpl::MapCJMPGenericTypeArgs(
     TypeSubst& genericTyMap, const AST::Decl& commonDecl, const AST::Decl& specificDecl)
 {
-    if (!(commonDecl.TestAttr(Attribute::GENERIC) && specificDecl.TestAttr(Attribute::GENERIC))) {
+    if (commonDecl.GetGenericsCount() != specificDecl.GetGenericsCount() ||
+        !(commonDecl.TestAttr(Attribute::GENERIC) && specificDecl.TestAttr(Attribute::GENERIC))) {
         return;
     }
     // 1. Handle nominalDecl type parameters
-    if (commonDecl.IsNominalDecl() && commonDecl.GetTy() && !commonDecl.GetTy()->typeArgs.empty()) {
-        for (size_t i = 0; i < commonDecl.GetTy()->typeArgs.size(); i++) {
-            auto commonType = commonDecl.GetTy()->typeArgs[i];
+    if (commonDecl.IsNominalDecl()) {
+        auto commonTy = commonDecl.GetTy();
+        auto specificTy = specificDecl.GetTy();
+        if (!Ty::IsTyCorrect(commonTy) || !Ty::IsTyCorrect(specificTy) ||
+            commonTy->typeArgs.size() != specificTy->typeArgs.size()) {
+            return;
+        }
+        for (size_t i = 0; i < commonTy->typeArgs.size(); i++) {
+            auto commonType = commonTy->typeArgs[i];
             if (commonType->IsGeneric()) {
-                Ptr<TyVar> commonGeneric = RawStaticCast<TyVar*>(commonType);
-                genericTyMap[commonGeneric] = specificDecl.GetTy()->typeArgs[i];
+                Ptr<TyVar> commonGeneric = RawStaticCast<TyVar*>(commonType.Ty());
+                genericTyMap[commonGeneric] = specificTy->typeArgs[i].Ty();
             }
         }
     }
 
     CheckCommonSpecificGenericMatch(specificDecl, commonDecl);
-    if (commonDecl.GetGenericsCount() != specificDecl.GetGenericsCount()) {
-        return;
-    }
     auto mapping = typeManager.GenerateGenericMappingFromGeneric(commonDecl, specificDecl);
     genericTyMap.insert(mapping.begin(), mapping.end());
 }

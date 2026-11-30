@@ -24,7 +24,7 @@ Ptr<Value> Translator::Visit(const AST::StructDecl& decl)
     CreateAnnotationInfo<StructDef>(decl, *structDef, structDef);
 
     // set type
-    auto chirType = StaticCast<StructType*>(chirTy.TranslateType(*decl.GetTy()));
+    auto chirType = StaticCast<StructType*>(chirTy.TranslateType(decl.GetTy()));
     structDef->SetType(*chirType);
     structDef->Set<LinkTypeInfo>(decl.TestAttr(AST::Attribute::GENERIC_INSTANTIATED)
             ? Linkage::INTERNAL
@@ -51,7 +51,7 @@ Ptr<Value> Translator::Visit(const AST::StructDecl& decl)
     }
     // set implemented interface
     for (auto& superInterfaceTy : decl.GetStableSuperInterfaceTys()) {
-        auto astType = TranslateType(*superInterfaceTy);
+        auto astType = TranslateType(AST::ModalTy{superInterfaceTy});
         // The implemented interface type must be of reference type.
         CJC_ASSERT(astType->IsRef());
         auto realType = StaticCast<ClassType*>(StaticCast<RefType*>(astType)->GetBaseType());

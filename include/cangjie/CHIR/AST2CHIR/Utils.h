@@ -20,14 +20,6 @@ namespace Cangjie {
 namespace CHIR {
 
 /**
- * @brief Translates the function's generic upper bounds.
- *
- * @param chirTy The CHIR type to be translated.
- * @param func The function declaration containing generic information.
- */
-void TranslateFunctionGenericUpperBounds(CHIRType& chirTy, const AST::FuncDecl& func);
-
-/**
  * @brief Adjusts the function type based on the function declaration.
  *
  * @param funcType The function type to be adjusted.
@@ -37,6 +29,21 @@ void TranslateFunctionGenericUpperBounds(CHIRType& chirTy, const AST::FuncDecl& 
  * @return Adjusted function type.
  */
 FuncType* AdjustFuncType(FuncType& funcType, const AST::FuncDecl& funcDecl, CHIRBuilder& builder, CHIRType& chirType);
+
+/**
+ * @brief Converts a value to the requested modal only if its type is Copyable,
+ * preserving its data type.
+ *
+ * @param value The input value.
+ * @param modal The target modal.
+ * @param builder The CHIR builder.
+ * @param parentBlock The block in which to append the conversion.
+ * @param loc The debug location of the conversion.
+ * @return Converted value, or the original value if its type is not Copyable
+ * or no conversion is needed.
+ */
+Value* TypeCastCopyableTypeIfNeeded(
+    Value& value, ModalInfo modal, CHIRBuilder& builder, Block& parentBlock, const DebugLocation& loc);
 
 /**
  * @brief Retrieves the debug location of an AST declaration.
@@ -76,12 +83,15 @@ std::vector<GenericType*> GetGenericParamType(const AST::Decl& decl, CHIRType& c
 std::string GetNameOfDefinedPackage(const AST::FuncDecl& funcDecl);
 
 /**
- * @brief Builds attribute information from an attribute pack.
+ * @brief Builds attribute information from a declaration.
  *
- * @param attr The attribute pack.
+ * A prepared @ArkTS wrapper keeps Attribute::FOREIGN in AST, but CHIR's FOREIGN means external, so this
+ * function clears it for prepared declarations.
+ *
+ * @param decl The declaration.
  * @return Attribute information.
  */
-AttributeInfo BuildAttr(const AST::AttributePack& attr);
+AttributeInfo BuildAttr(const AST::Decl& decl);
 
 /**
  * @brief Builds attribute information for a variable declaration.
@@ -223,6 +233,8 @@ std::pair<Type*, bool> GetInstMemberTypeByNameCheckingReadOnly(
     const GenericType& rootType, const std::vector<std::string>& names, CHIRBuilder& builder);
 
 Type* AddRefIfFuncIsMutOrClass(Type& thisType, const AST::FuncDecl& funcDecl, CHIRBuilder& builder);
+
+ModalInfo ASTModal2CHIRModal(const Cangjie::ModalInfo& astModal);
 } // namespace CHIR
 } // namespace Cangjie
 

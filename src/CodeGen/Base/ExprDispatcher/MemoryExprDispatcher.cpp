@@ -15,6 +15,7 @@
 #include "Base/CHIRExprWrapper.h"
 #include "CGModule.h"
 #include "IRBuilder.h"
+#include "Utils/ModalWrite.h"
 #include "cangjie/CHIR/IR/Annotation.h"
 #include "cangjie/CHIR/IR/Type/ClassDef.h"
 #include "cangjie/CHIR/IR/Value/Value.h"
@@ -173,7 +174,8 @@ llvm::Value* HandleStoreExpr(IRBuilder2& irBuilder, const CHIR::Store& store)
             CGValue((cgMod | addr)->GetRawValue(), retAddrCGType, (cgMod | addr)->IsSRetArg()),
             DeRef(*addr->GetType())->GetTypeArgs()[0]);
     }
-    return irBuilder.CreateStore(valueVal, *(cgMod | addr));
+    return irBuilder.CreateStore(valueVal, *(cgMod | addr), nullptr,
+        ClassifyModalWrite(irBuilder.GetCGContext().GetCHIRBuilder(), store));
 }
 
 llvm::Value* GetElementRefOfOptionLikeT(
@@ -272,7 +274,12 @@ void HandleStoreElementRef(IRBuilder2& irBuilder, const CHIR::StoreElementRef& s
         }
         auto typeInfoOfSrc = irBuilder.CreateTypeInfo(srcCGType->GetOriginal());
         auto size = irBuilder.GetLayoutSize_32(srcCGType->GetOriginal());
-        auto tmp = irBuilder.CallClassIntrinsicAlloc({typeInfoOfSrc, size});
+        // The box region follows the struct value's modal: a `S @local!` this must be
+        // boxed into the region, and its reference-bearing payload slots are then
+        // region->heap edges that need the modal-aware barrier.
+        bool boxInLocalRegion = srcCGType->GetOriginal().IsLocalRegion();
+        auto payloadWriteKind = boxInLocalRegion ? ModalWriteKind::MAYBE_LOCAL : ModalWriteKind::NONE;
+        auto tmp = irBuilder.CallClassIntrinsicAlloc({typeInfoOfSrc, size}, boxInLocalRegion);
         auto payloadPtr = irBuilder.GetPayloadFromObject(tmp);
         // Note: in this branch, it means:
         // - we are assigning a "struct" that doesn't begin with TypeInfo* to an address
@@ -280,12 +287,13 @@ void HandleStoreElementRef(IRBuilder2& irBuilder, const CHIR::StoreElementRef& s
         // - we are in the scope of a struct instance method(without "$withTI" postfix),
         //   the "struct" mentioned above is the `this` parameter of the method.
         if (IsTypeContainsRef(srcCGType->GetLLVMType())) {
-            irBuilder.CallGCWriteAgg(srcCGType->GetLayoutType(), {tmp, payloadPtr, srcValue, size});
+            irBuilder.CallGCWriteAgg(srcCGType->GetLayoutType(), {tmp, payloadPtr, srcValue, size}, payloadWriteKind);
         } else {
             irBuilder.CreateMemCpy(payloadPtr, llvm::MaybeAlign(), srcValue, llvm::MaybeAlign(), size);
         }
         auto destAddr = irBuilder.CreateGEP(*place, path);
-        irBuilder.CreateStore(CGValue(tmp, destAddr.GetCGType()->GetPointerElementType()), destAddr);
+        irBuilder.CreateStore(CGValue(tmp, destAddr.GetCGType()->GetPointerElementType()), destAddr, nullptr,
+            ClassifyModalWrite(irBuilder.GetCGContext().GetCHIRBuilder(), storeElementRef));
     } else if (auto node = DynamicCast<CHIR::LocalVar*>(rhs);
                node && node->GetExpr()->IsConstantNull() && rhs->GetType()->IsClass()) {
         // If the source is null or class, do nothing.
@@ -298,7 +306,8 @@ void HandleStoreElementRef(IRBuilder2& irBuilder, const CHIR::StoreElementRef& s
                 ->addAttributeAtIndex(static_cast<unsigned>(llvm::AttributeList::FunctionIndex),
                     llvm::Attribute::get(cgMod.GetLLVMContext(), CJ2C_ATTR));
         }
-        irBuilder.CreateStore(*value, irBuilder.CreateGEP(*place, path));
+        irBuilder.CreateStore(*value, irBuilder.CreateGEP(*place, path), nullptr,
+            ClassifyModalWrite(irBuilder.GetCGContext().GetCHIRBuilder(), storeElementRef));
     }
 }
 

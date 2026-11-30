@@ -28,7 +28,7 @@ public:
         OwnedPtr<AST::PackageDecl> pkgDecl;
         std::unordered_map<std::string, Ptr<AST::Decl>> exportIDDeclMap;
         std::map<std::string, AST::OrderedDeclSet> declMap;
-        std::map<std::string, Ptr<AST::Decl>> implicitDeclMap;
+        std::map<std::string, AST::OrderedDeclSet> implicitDeclMap;
         std::string cjoPath;
         bool onlyUsedByMacro{false};
     };
@@ -199,6 +199,8 @@ public:
      */
     void SubstituteImportedTypeAliasTy(const std::vector<Ptr<AST::Package>>& srcPackages);
 
+    void SetImportedCopyTypes(const std::vector<Ptr<AST::Package>>& packages);
+
     /**
      * @brief Replace TypeAliasTy in a node.
      * @param node The node to replace TypeAliasTy.
@@ -231,7 +233,7 @@ private:
     // Flag to track if BuildIndex has been called
     bool hasBuildIndex{false};
     // Cache for substituted type alias to real type.
-    std::unordered_map<Ptr<AST::Ty>, Ptr<AST::Ty>> typeAliasCache;
+    std::unordered_map<AST::ModalTy, AST::ModalTy> typeAliasCache;
 };
 } // namespace Cangjie
 #endif

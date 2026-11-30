@@ -206,10 +206,6 @@ CGType::CGGenericKind CGType::GetCGGenericKind(const CHIR::Type& chirType)
     if (hasGenericTypeArg) {
         return CGGenericKind::DYNAMIC_GI;
     } else if (chirType.GetTypeArgs().empty()) {
-        if (auto ct = dynamic_cast<const CHIR::CustomType*>(&chirType); ct && !ct->GetGenericArgs().empty()) {
-            CJC_ASSERT(ct->GetCustomTypeDef()->TestAttr(CHIR::Attribute::GENERIC_INSTANTIATED));
-            return CGGenericKind::STATIC_GI;
-        }
         return CGGenericKind::CONCRETE;
     } else {
         return CGGenericKind::STATIC_GI;
@@ -232,6 +228,11 @@ llvm::GlobalVariable* CGType::GetOrCreateTypeInfo()
 {
     CJC_ASSERT_WITH_MSG(!chirType.IsThis(), "Should not get typeinfo of ThisType.");
     CJC_ASSERT_WITH_MSG(!chirType.IsRef(), "Should not get typeinfo of RefType.");
+    // Type info exists only for data types, never for modal types.
+    auto dataTy = chirType.GetDataType(cgMod.GetCGContext().GetCHIRBuilder());
+    if (dataTy != &chirType) {
+        return GetOrCreate(cgMod, dataTy)->GetOrCreateTypeInfo();
+    }
     if (typeInfo) {
         return typeInfo;
     }
@@ -989,7 +990,9 @@ std::string GetTypeQualifiedNameOfCustomTypeForReflect(
 std::string GetTypeQualifiedNameForReflect(CGModule& cgMod, const CHIR::Type& t, bool forNameFieldOfTi = false)
 {
     if (t.IsPrimitive()) {
-        return t.ToString();
+        // TI / qualified names are for data types only; omit modal suffixes like " @local?".
+        auto ite = CHIR::TYPEKIND_TO_STRING.find(t.GetTypeKind());
+        return ite == CHIR::TYPEKIND_TO_STRING.end() ? "UnknownType" : ite->second;
     }
     auto k = t.GetTypeKind();
     CJC_ASSERT(k != ChirTypeKind::TYPE_INVALID);

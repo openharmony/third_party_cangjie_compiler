@@ -746,6 +746,24 @@ void GlobalOptions::RefactJobs()
 
 void GlobalOptions::RefactAggressiveParallelCompileOption()
 {
+    // A named output file via `-o` (except a directory) requests a single output: APC must be
+    // disabled, otherwise the frontend writes several LLVM modules into the same output file
+    // concurrently, which corrupts the result. This also covers case variants ('xxx.BC') or
+    // trailing blanks/dots ('xxx.bc ', 'xxx.bc.'), and non-bitcode names ('xxx.bin').
+    if (frontendMode && !output.empty() && !FileUtil::IsDir(output)) {
+        bool requestsParallel =
+            (aggressiveParallelCompile.has_value() && aggressiveParallelCompile.value() > 1) ||
+            aggressiveParallelCompileWithoutArg;
+        if (requestsParallel) {
+            DiagnosticEngine diag;
+            diag.RegisterHandler(diagFormat);
+            (void)diag.DiagnoseRefactor(
+                DiagKindRefactor::driver_apc_conflicts_with_single_bc_output, DEFAULT_POSITION, output);
+        }
+        aggressiveParallelCompile = 1;
+        return;
+    }
+
     if (target.os == Triple::OSType::WINDOWS || target.os == Triple::OSType::DARWIN ||
         target.os == Triple::OSType::IOS) {
         // When the user's input compile options contain `--apc` and the os is windows or mac,
@@ -957,6 +975,45 @@ void GlobalOptions::CollectOrderedInputFiles(ArgInstance& arg, uint64_t idx)
         default:
             CJC_ABORT();
     }
+}
+
+bool GlobalOptions::IsCompatModeEnabled() const
+{
+    return compatVersion.has_value();
+}
+
+VersionInfo GlobalOptions::GetCompatVersion() const
+{
+    return compatVersion.value_or(VersionInfo::Current());
+}
+
+void GlobalOptions::SetCompatVersion(const VersionInfo& version)
+{
+    compatVersion = version;
+}
+
+const std::vector<VersionInfo>& GlobalOptions::GetSupportedCompatVersions()
+{
+    // Single source of truth is the compat_version_value whitelist declared in Options.inc;
+    // the option table validates --compat-version against the very same list.
+    static const std::vector<VersionInfo> supportedVersions = [] {
+        std::vector<VersionInfo> versions;
+        for (const auto& optionValue : Options::GetPredefinedValues(Options::ID::COMPAT_VERSION)) {
+            VersionInfo version = ParseVersion(optionValue.value, false, false);
+            CJC_ASSERT(version.isValid);
+            if (version.isValid) {
+                versions.push_back(version);
+            }
+        }
+        return versions;
+    }();
+    return supportedVersions;
+}
+
+bool GlobalOptions::IsSupportedCompatVersion(uint32_t major, uint32_t minor)
+{
+    return std::any_of(GetSupportedCompatVersions().begin(), GetSupportedCompatVersions().end(),
+        [major, minor](const VersionInfo& version) { return version.major == major && version.minor == minor; });
 }
 
 bool GlobalOptions::ParseFromArgs(ArgList& argList)
@@ -1356,6 +1413,12 @@ std::pair<std::string, std::string> GlobalOptions::GenerateNamesOfCachedDirAndFi
             fileName += filePath;
         }
     }
+    // Compatibility mode can change semantic analysis for identical sources. Include the explicit
+    // target in the cache key so artifacts from different modes are never reused.
+    if (IsCompatModeEnabled()) {
+        const auto version = GetCompatVersion();
+        fileName += "-compat-" + std::to_string(version.major) + "." + std::to_string(version.minor);
+    }
     auto hashedFileName = HashString(fileName);
     std::string folder = FileUtil::JoinPath(compilationCachedPath, ".cached");
     return std::make_pair(std::move(folder), std::move(hashedFileName));
@@ -1671,6 +1734,7 @@ std::vector<std::string> GlobalOptions::ToSerialized() const
     result.emplace_back(BoolToSerializedString(enableCoverage));
     result.emplace_back(SanitizerTypeToSerializedString());
     result.emplace_back(BoolToSerializedString(experimentalMode));
+    result.emplace_back(BoolToSerializedString(enableLocalMode));
     result.emplace_back(OverflowStrategyToSerializedString());
     (void)result.emplace_back(BoolToSerializedString(interpreter));
     (void)result.emplace_back(VectorStrToSerializedString(interpreterSearchPaths, ":"));

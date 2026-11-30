@@ -6,8 +6,9 @@
 
 // The Cangjie API is in Beta. For details on its capabilities and limitations, please refer to the README file.
 
+#include <unordered_map>
+
 #include "cangjie/CHIR/Optimization/UnitUnify.h"
-#include "cangjie/CHIR/Analysis/Utils.h"
 #include "cangjie/CHIR/Utils/CHIRCasting.h"
 #include "cangjie/CHIR/Utils/Visitor/Visitor.h"
 
@@ -38,17 +39,17 @@ UnitUnify::UnitUnify(CHIRBuilder& builder) : builder(builder)
 {
 }
 
-void UnitUnify::RunOnPackage(const Ptr<const Package>& package, bool isDebug)
+void UnitUnify::RunOnPackage(const Ptr<const Package>& package)
 {
     for (auto func : package->GetGlobalFuncsWithBody()) {
-        RunOnFunc(func, isDebug);
+        RunOnFunc(func);
     }
 }
 
-void UnitUnify::RunOnFunc(const Ptr<Function>& func, bool isDebug)
+void UnitUnify::RunOnFunc(const Ptr<Function>& func)
 {
-    Ptr<Constant> optUnit;
-    auto preAcation = [this, isDebug, &optUnit](Expression& expr) {
+    std::unordered_map<Mode, Constant*> localUnit;
+    auto preAcation = [this, &localUnit](Expression& expr) {
         // skip lambda to avoid create many Constant expression to effect function inline
         // maybe we can discuss later
         if (Is<Lambda>(expr)) {
@@ -58,23 +59,21 @@ void UnitUnify::RunOnFunc(const Ptr<Function>& func, bool isDebug)
             return VisitResult::CONTINUE;
         }
         if (NeedUnify(expr)) {
-            LoadOrCreateUnit(optUnit, expr.GetParentBlockGroup());
-            expr.GetResult()->ReplaceWith(*optUnit->GetResult(), expr.GetParentBlockGroup());
-            if (isDebug) {
-                std::cout << "[UnitUnify] unit unify" << ToPosInfo(expr.GetDebugLocation()) << ".\n";
+            auto localInfo = expr.GetResult()->GetType()->GetModalInfo().Local();
+            auto it = localUnit.find(localInfo);
+            Constant* constant = nullptr;
+            if (it != localUnit.end()) {
+                constant = it->second;
+            } else {
+                auto entryBlock = expr.GetParentBlockGroup()->GetEntryBlock();
+                auto unitTy = builder.WithModal(builder.GetUnitTy(), localInfo);
+                constant = builder.CreateConstantExpression<UnitLiteral>(unitTy, entryBlock);
+                entryBlock->InsertExprIntoHead(*constant);
+                localUnit[localInfo] = constant;
             }
+            expr.GetResult()->ReplaceWith(*constant->GetResult(), expr.GetParentBlockGroup());
         }
         return VisitResult::CONTINUE;
     };
     Visitor::Visit(*func, preAcation);
-}
-
-void UnitUnify::LoadOrCreateUnit(Ptr<Constant>& constant, const Ptr<BlockGroup>& group)
-{
-    if (constant != nullptr) {
-        return;
-    }
-    auto entryBlock = group->GetEntryBlock();
-    constant = builder.CreateConstantExpression<UnitLiteral>(builder.GetUnitTy(), entryBlock);
-    constant->MoveBefore(entryBlock->GetExpressions()[0]);
 }

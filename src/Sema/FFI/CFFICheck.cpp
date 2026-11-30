@@ -14,7 +14,10 @@
 
 #include "TypeCheckerImpl.h"
 
+#include "NativeFFI/ArkTS/ArkTSInterop.h"
 #include "TypeCheckUtil.h"
+
+#include "cangjie/AST/Utils.h"
 
 using namespace Cangjie;
 using namespace Cangjie::AST;
@@ -44,7 +47,7 @@ void CheckAnnoCallingConv(Decl& decl, const Annotation& anno, DiagnosticEngine& 
         diag.DiagnoseRefactor(DiagKindRefactor::sema_illegal_scope_use_of_annotation, anno, "@CallingConv");
         return;
     }
-    if (decl.astKind != ASTKind::FUNC_DECL || (!decl.TestAttr(Attribute::FOREIGN) && !decl.TestAttr(Attribute::C))) {
+    if (decl.astKind != ASTKind::FUNC_DECL || (!IsExternalForeign(decl) && !decl.TestAttr(Attribute::C))) {
         // Will be replaced with anno->identifier.
         diag.DiagnoseRefactor(DiagKindRefactor::sema_only_cfunc_can_use_annotation, anno, "@CallingConv");
         return;
@@ -72,7 +75,7 @@ void CheckAnnoFastNative(const Decl& decl, const Annotation& anno, DiagnosticEng
     if (!anno.args.empty()) {
         diag.Diagnose(*anno.args[0], DiagKind::sema_annotation_error_arg_num, "@FastNative", "no");
     }
-    if (decl.astKind != ASTKind::FUNC_DECL || !decl.TestAttr(Attribute::FOREIGN)) {
+    if (decl.astKind != ASTKind::FUNC_DECL || !IsExternalForeign(decl)) {
         // Will be merged with sema_illegal_scope_use_of_annotation.
         std::string prefix = decl.astKind == ASTKind::FUNC_DECL ? "non-foreign " : "";
         diag.Diagnose(anno, DiagKind::sema_illegal_use_of_annotation, prefix + DeclKindToString(decl), "@FastNative");
@@ -107,25 +110,26 @@ AnnoCheckMap& GetAnnoCheckMap()
         {AnnotationKind::CALLING_CONV, CheckAnnoCallingConv},
         {AnnotationKind::FASTNATIVE, CheckAnnoFastNative},
         {AnnotationKind::FROZEN, CheckAnnoFrozen},
+        {AnnotationKind::ARKTS_RAW_VALUE, Native::FFI::ArkTS::CheckAnnoRawValue},
     };
     return annoCheckMap;
 }
 
-bool IsZeroSizedTy(const Ty& ty)
+bool IsZeroSizedTy(DataTy ty)
 {
-    std::unordered_set<const Ty*> traversesCache;
-    std::function<bool(const Ty& ty)> isZeroSizedTy = [&isZeroSizedTy, &traversesCache](const Ty& ty) {
-        if (ty.IsUnitOrNothing()) {
+    std::unordered_set<DataTy> traversesCache;
+    std::function<bool(DataTy ty)> isZeroSizedTy = [&isZeroSizedTy, &traversesCache](DataTy ty) {
+        if (ty->IsUnitOrNothing()) {
             return true;
         }
-        if (!ty.IsStruct()) {
+        if (!ty->IsStruct()) {
             return false;
         }
-        if (traversesCache.find(&ty) != traversesCache.end()) {
+        if (traversesCache.find(ty) != traversesCache.end()) {
             return false;
         }
-        traversesCache.emplace(&ty);
-        auto decl = Ty::GetDeclPtrOfTy(&ty);
+        traversesCache.insert(ty);
+        auto decl = Ty::GetDeclPtrOfTy(ty);
         CJC_ASSERT(decl != nullptr && decl->astKind == ASTKind::STRUCT_DECL);
         auto sd = StaticCast<StructDecl*>(decl);
         auto& body = sd->body;
@@ -134,8 +138,8 @@ bool IsZeroSizedTy(const Ty& ty)
             if (member->astKind != ASTKind::VAR_DECL || member->TestAttr(Attribute::STATIC)) {
                 continue;
             }
-            CJC_ASSERT(Ty::IsTyCorrect(member->GetTy()));
-            if (!isZeroSizedTy(*member->GetTy())) {
+            CJC_ASSERT(member->GetTy().IsCorrect());
+            if (!isZeroSizedTy(member->DataTy())) {
                 return false;
             }
         }
@@ -171,7 +175,7 @@ void TypeChecker::TypeCheckerImpl::SetForeignABIAttr(Decl& decl)
 {
     // Will unify the judgment of foreign, foreign, C, and backend.
     // Update W/R in class Attribute.
-    if (HasModifier(decl.modifiers, TokenKind::FOREIGN)) {
+    if (HasModifier(decl.modifiers, TokenKind::FOREIGN) && !Native::FFI::ArkTS::IsArkTSDecl(decl)) {
         auto defaultABI = GetDefaultABI();
         for (auto& anno : decl.annotations) {
             if (anno->kind == AnnotationKind::C) {
@@ -212,7 +216,7 @@ bool TypeChecker::TypeCheckerImpl::IsInCFunc(const ASTContext& ctx, const AST::R
     Symbol* curFuncSym = ScopeManager::GetCurSymbolByKind(SymbolKind::FUNC_LIKE, ctx, re.scopeName);
     while (curFuncSym && curFuncSym->scopeName.length() > 0) {
         if (auto le = DynamicCast<LambdaExpr*>(curFuncSym->node);
-            le && Ty::IsTyCorrect(le->GetTy()) && le->GetTy()->IsCFunc()) {
+            le && le->GetTy().IsCorrect() && le->GetTy()->IsCFunc()) {
             return true;
         }
         curFuncSym = ScopeManager::GetCurSymbolByKind(SymbolKind::FUNC_LIKE, ctx, curFuncSym->scopeName);
@@ -222,18 +226,18 @@ bool TypeChecker::TypeCheckerImpl::IsInCFunc(const ASTContext& ctx, const AST::R
 
 void TypeChecker::TypeCheckerImpl::CheckCTypeMember(const Decl& decl)
 {
-    if (decl.astKind != ASTKind::VAR_DECL || Ty::IsInitialTy(decl.GetTy()) || decl.outerDecl == nullptr ||
-        !Ty::IsTyCorrect(decl.outerDecl->GetTy())) {
+    if (decl.astKind != ASTKind::VAR_DECL || Ty::IsInitialTy(decl.DataTy()) || decl.outerDecl == nullptr ||
+        !decl.outerDecl->GetTy().IsCorrect()) {
         return;
     }
-    if (Ty::IsCStructType(*decl.outerDecl->GetTy())) {
+    if (decl.outerDecl->GetTy()->IsCStructType()) {
         const auto& vd = StaticCast<const VarDecl&>(decl);
         if (vd.GetTy()->IsUnit()) {
             diag.Diagnose(vd.identifier.Begin(), vd.type ? vd.type->end : vd.identifier.End(),
                 DiagKind::sema_cstruct_cannot_have_unit_fields, vd.identifier.Val());
             return;
         }
-        if (Ty::IsMetCType(*vd.GetTy())) {
+        if (vd.GetTy()->IsMetCType()) {
             return;
         }
         diag.Diagnose(vd.identifier.Begin(), vd.type ? vd.type->end : vd.identifier.End(),
@@ -243,13 +247,21 @@ void TypeChecker::TypeCheckerImpl::CheckCTypeMember(const Decl& decl)
 
 void TypeChecker::TypeCheckerImpl::CheckUnsafeInvoke(const CallExpr& ce)
 {
-    if (ce.resolvedFunction == nullptr || !Ty::IsTyCorrect(ce.resolvedFunction->GetTy()) ||
-        !IsUnsafeBackend(backendType)) {
+    if (ce.resolvedFunction == nullptr || !ce.resolvedFunction->GetTy().IsCorrect() || !IsUnsafeBackend(backendType)) {
         return;
     }
-    auto funcTy = StaticCast<FuncTy*>(ce.resolvedFunction->GetTy());
+    // Without --experimental an ArkTS declaration keeps its foreign spelling
+    // but no wrapper is prepared; the unsafe rule must not pre-empt the gate
+    // with a second user-facing diagnostic.
+    if (Native::FFI::ArkTS::IsGatedArkTSDecl(*ce.resolvedFunction)) {
+        return;
+    }
+    auto funcTy = StaticCast<FuncTy*>(ce.resolvedFunction->DataTy());
+    // A prepared @ArkTS wrapper keeps FOREIGN as its source identity but is an
+    // ordinary Cangjie function: its calls do not need 'unsafe'. Generic and
+    // preset declarations are still external and keep the requirement.
     bool isUnsafe = ce.resolvedFunction->TestAttr(Attribute::UNSAFE) ||
-        ce.resolvedFunction->TestAttr(Attribute::FOREIGN) || funcTy->isC;
+        IsExternalForeign(*ce.resolvedFunction) || funcTy->isC;
     if (!isUnsafe) {
         return;
     }
@@ -268,9 +280,9 @@ void TypeChecker::TypeCheckerImpl::CheckLegalityOfUnsafeAndInout(Node& root)
             const auto& fa = static_cast<const FuncArg&>(*node);
             // If the object modified by inout isn't a RefExpr or MemberAccess node or doesn't meet CType constraint,
             // it's wrong and will be diagnosed in the previous stage.
-            if (fa.withInout && Ty::IsTyCorrect(fa.expr->GetTy()) &&
+            if (fa.withInout && fa.expr->GetTy().IsCorrect() &&
                 Utils::In(fa.expr->astKind, {ASTKind::REF_EXPR, ASTKind::MEMBER_ACCESS}) &&
-                Ty::IsMetCType(*fa.expr->GetTy()) && IsZeroSizedTy(*fa.expr->GetTy())) {
+                fa.expr->GetTy()->IsMetCType() && IsZeroSizedTy(fa.expr->DataTy())) {
                 diag.DiagnoseRefactor(DiagKindRefactor::sema_inout_modify_cstring_or_zerosized, fa, "zero-sized type");
             }
         }
@@ -280,20 +292,37 @@ void TypeChecker::TypeCheckerImpl::CheckLegalityOfUnsafeAndInout(Node& root)
 
 void TypeChecker::TypeCheckerImpl::UnsafeCheck(const FuncBody& fb)
 {
-    if (fb.funcDecl && (fb.funcDecl->TestAttr(Attribute::FOREIGN) || fb.funcDecl->TestAttr(Attribute::C))) {
+    // ArkTS declarations use the C-foreign spelling but not the C ABI: their
+    // parameter types are ArkTS-mapped types (Option/Array/...), not C
+    // types. The exemption therefore requires the C-foreign spelling on the
+    // function itself (FOREIGN) and one of the two ArkTS shapes: its own
+    // @ArkTS annotation (an @ArkTS foreign declaration) or an enclosing
+    // @ArkTS foreign class/interface (the Sema equivalent of
+    // IsArkTSForeignClassMember). An @ArkTS class that is not FOREIGN must
+    // not exempt its foreign members from the C ABI checks.
+    bool arktsDecl = fb.funcDecl && fb.funcDecl->TestAttr(Attribute::FOREIGN) &&
+        (fb.funcDecl->HasAnno(AnnotationKind::ARKTS) ||
+            (fb.funcDecl->outerDecl && fb.funcDecl->outerDecl->HasAnno(AnnotationKind::ARKTS) &&
+                fb.funcDecl->outerDecl->TestAttr(Attribute::FOREIGN)));
+    if (fb.funcDecl && !arktsDecl && !Native::FFI::ArkTS::IsGatedArkTSDecl(*fb.funcDecl) &&
+        (fb.funcDecl->TestAttr(Attribute::FOREIGN) || fb.funcDecl->TestAttr(Attribute::C))) {
         CJC_ASSERT(!fb.paramLists.empty() && "function body's param list cannot be empty!");
         for (auto& arg : fb.paramLists[0]->params) {
             CheckCFuncParam(*arg);
         }
         CJC_NULLPTR_CHECK(fb.retType);
-        if (!Ty::IsTyCorrect(fb.retType->GetTy())) {
+        if (!fb.retType->GetTy().IsCorrect()) {
             return;
         }
-        if (!Ty::IsMetCType(*fb.retType->GetTy())) {
+        if (fb.retType->GetTy().IsLocalType()) {
+            DiagExpectedDataType(*fb.retType);
+            return;
+        }
+        if (!fb.retType->GetTy()->IsMetCType()) {
             auto builder = diag.DiagnoseRefactor(DiagKindRefactor::sema_invalid_cfunc_return_type, *fb.retType,
                 GetFuncBodyRange(fb, *fb.retType));
-            builder.AddNote("return type is " + fb.retType->GetTy()->String());
-        } else if (Is<VArrayTy>(fb.retType->GetTy())) {
+            builder.AddNote("return type is " + fb.retType->GetTy().String());
+        } else if (Is<VArrayTy>(fb.retType->DataTy())) {
             // VArray not allowed as CFunc return type.
             diag.DiagnoseRefactor(
                 DiagKindRefactor::sema_varray_in_cfunc, *fb.retType, GetFuncBodyRange(fb, *fb.retType));
@@ -303,31 +332,47 @@ void TypeChecker::TypeCheckerImpl::UnsafeCheck(const FuncBody& fb)
 
 void TypeChecker::TypeCheckerImpl::CheckCFuncParam(const AST::FuncParam& fp)
 {
-    if (!Ty::IsTyCorrect(fp.GetTy())) {
+    if (!fp.GetTy().IsCorrect()) {
         return;
     }
     if (fp.isNamedParam) {
         diag.Diagnose(fp, DiagKind::sema_cfunc_cannot_have_named_args);
     }
+    if (fp.GetTy().IsLocalType()) {
+        if (fp.type) {
+            DiagExpectedDataType(*fp.type);
+        } else {
+            DiagExpectedDataType(fp);
+        }
+        return;
+    }
     if (fp.GetTy()->IsUnit()) {
         diag.Diagnose(fp.identifier.Begin(), fp.type->end, DiagKind::sema_cfunc_cannot_have_unit_args);
-    } else if (!Ty::IsMetCType(*fp.GetTy())) {
+    } else if (!fp.GetTy()->IsMetCType()) {
         diag.Diagnose(fp.identifier.Begin(), fp.type->end, DiagKind::sema_invalid_cfunc_arg_type);
     }
 }
 
 void TypeChecker::TypeCheckerImpl::CheckCFuncParamType(const AST::Type& type)
 {
+    if (!type.GetTy().IsCorrect()) {
+        return;
+    }
+    if (type.GetTy().IsLocalType()) {
+        DiagExpectedDataType(type);
+        return;
+    }
     if (type.GetTy()->IsUnit()) {
         diag.Diagnose(type.begin, type.end, DiagKind::sema_cfunc_cannot_have_unit_args);
-    } else if (!Ty::IsMetCType(*type.GetTy())) {
+    } else if (!type.GetTy()->IsMetCType()) {
         diag.Diagnose(type.begin, type.end, DiagKind::sema_invalid_cfunc_arg_type);
     }
 }
 
 void TypeChecker::TypeCheckerImpl::PreCheckAnnoForCFFI(Decl& decl)
 {
-    if (HasModifier(decl.modifiers, TokenKind::FOREIGN) && !decl.HasAnno(AnnotationKind::C)) {
+    if (HasModifier(decl.modifiers, TokenKind::FOREIGN) && !decl.HasAnno(AnnotationKind::C) &&
+        !decl.HasAnno(AnnotationKind::ARKTS)) {
         // Check node.
         auto modifier = decl.modifiers.crbegin();
         if (decl.astKind == ASTKind::CLASS_DECL) {
@@ -335,6 +380,9 @@ void TypeChecker::TypeCheckerImpl::PreCheckAnnoForCFFI(Decl& decl)
         }
         if (decl.astKind == ASTKind::INTERFACE_DECL) {
             diag.Diagnose(*modifier, DiagKind::sema_unexpected_wrapper, "interface declaration");
+        }
+        if (decl.astKind == ASTKind::ENUM_DECL) {
+            diag.Diagnose(*modifier, DiagKind::sema_unexpected_wrapper, "enum declaration");
         }
         // Will be merged with sema_unexpected_wrapper.
         if (decl.astKind == ASTKind::VAR_DECL) {
@@ -357,7 +405,7 @@ void TypeChecker::TypeCheckerImpl::PreCheckAnnoForCFFI(Decl& decl)
         }
     }
 
-    if (decl.astKind == ASTKind::FUNC_DECL) {
+    if (decl.astKind == ASTKind::FUNC_DECL && !Native::FFI::ArkTS::IsArkTSDecl(decl)) {
         if (decl.TestAttr(AST::Attribute::FOREIGN)) {
             decl.EnableAttr(Attribute::NO_MANGLE);
         }

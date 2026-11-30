@@ -38,7 +38,7 @@ void JavaDesugarManager::ProcessJavaMirrorImplStages(AfterTypeCheckContext& ctx,
 
     Process<GenerateInJavaImplRegistryCompanion>(ctx, typeManager, lib);
     Process<DesugarJavaImplSuperConstructorCall>(ctx, typeManager, lib, jniBridge, diag, utils);
-    Process<GenerateInJavaImplReferenceWrapper>(ctx, typeManager, importManager, lib, factory);
+    Process<GenerateInJavaImplReferenceWrapper>(ctx, typeManager, lib, factory);
     Process<DesugarJavaImplSuperMethodCall>(ctx, lib, factory);
     Process<RewriteJavaImplReferenceWrapperFields>(ctx, typeManager, utils, desugarPropRef);
     Process<GenerateNativeBridgeForJavaImpl>(ctx, typeManager, importManager, lib, jniBridge);
@@ -50,7 +50,7 @@ void JavaDesugarManager::ProcessJavaMirrorImplStages(AfterTypeCheckContext& ctx,
 
 void JavaDesugarManager::ProcessCallSiteDesugarStages(AfterTypeCheckContext& ctx)
 {
-    Process<DesugarJArray>(ctx, typeManager, importManager, lib);
+    Process<DesugarJArray>(ctx, typeManager, importManager, lib, factory);
     Process<DesugarTypeCheckingAndCasting>(ctx, lib, diag, utils);
 }
 

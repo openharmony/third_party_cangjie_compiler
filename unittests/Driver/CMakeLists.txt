@@ -6,7 +6,7 @@
 
 # The Cangjie API is in Beta. For details on its capabilities and limitations, please refer to the README file.
 
-add_executable(DriverTest DriverTest.cpp ToolchainTest.cpp TempFileManagerTest.cpp ${CANGJIE_SRC_OBJECTS})
+add_executable(DriverTest DriverTest.cpp ToolchainTest.cpp TempFileManagerTest.cpp ResponseFilePolicyTest.cpp ${CANGJIE_SRC_OBJECTS})
 target_link_libraries(
     DriverTest
     GTest::gtest

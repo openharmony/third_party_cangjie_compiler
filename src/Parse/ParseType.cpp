@@ -13,9 +13,7 @@
 
 #include "ParserImpl.h"
 
-#include "cangjie/AST/Match.h"
-#include "cangjie/Basic/StringConvertor.h"
-#include "cangjie/Utils/Utils.h"
+#include "cangjie/AST/ASTCasting.h"
 
 using namespace Cangjie;
 using namespace AST;
@@ -30,7 +28,7 @@ OwnedPtr<AST::Type> ParserImpl::ParseBaseType()
     if (Skip(TokenKind::LPAREN)) {
         return ParseTypeWithParen();
     }
-    if (SeeingPrimTypes()) {
+    if (SeeingPrimitiveType()) {
         OwnedPtr<PrimitiveType> primType = MakeOwned<PrimitiveType>();
         primType->begin = lookahead.Begin();
         primType->end = lookahead.End();
@@ -72,6 +70,12 @@ OwnedPtr<AST::Type> ParserImpl::ParseVarrayType()
     //  ^ Parse the type argument of VArray.
     ret->typeArgument = ParseType();
     if (ret->typeArgument->IsInvalid()) {
+        return MakeOwned<InvalidType>(lookahead.Begin());
+    }
+    if (ret->typeArgument->modal.HasLocal()) {
+        DiagUnexpectedModal(MakeRange(ret->typeArgument->modal.LocalBegin(), ret->typeArgument->modal.LocalEnd()));
+        ret->EnableAttr(Attribute::IS_BROKEN);
+        ConsumeUntilAny({TokenKind::NL, TokenKind::GT});
         return MakeOwned<InvalidType>(lookahead.Begin());
     }
     // <T, $N>
@@ -138,15 +142,24 @@ OwnedPtr<AST::Type> ParserImpl::ParseQualifiedType()
 }
 
 OwnedPtr<AST::Type> ParserImpl::ParseTupleType(
-    std::vector<OwnedPtr<Type>> types, const Position lParenPos, const Position rParenPos) const
+    std::vector<OwnedPtr<Type>> types, const Position& lParenPos, const Position& rParenPos)
 {
     OwnedPtr<TupleType> tupleType = MakeOwned<TupleType>();
     tupleType->begin = lParenPos;
     tupleType->leftParenPos = lParenPos;
     tupleType->rightParenPos = rParenPos;
+    bool broken{false};
     for (auto& type : types) {
+        if (type->modal.HasLocal()) {
+            DiagUnexpectedModal(MakeRange(type->modal.LocalBegin(), type->modal.LocalEnd()));
+            type->EnableAttr(Attribute::IS_BROKEN);
+            broken = true;
+        }
         tupleType->commaPosVector.emplace_back(type->commaPos);
         tupleType->fieldTypes.emplace_back(std::move(type));
+    }
+    if (broken) {
+        return MakeOwned<InvalidType>(lParenPos);
     }
     tupleType->end = rParenPos;
     tupleType->end.column += 1;
@@ -226,7 +239,7 @@ OwnedPtr<AST::Type> ParserImpl::ParseTypeWithParen()
     return ParseFuncType(std::move(types), lParenPos, rParenPos);
 }
 
-OwnedPtr<ParenType> ParserImpl::ParseParenType(
+OwnedPtr<Type> ParserImpl::ParseParenType(
     const Position& lParenPos, const Position& rParenPos, OwnedPtr<Type> type)
 {
     if (!type->typeParameterName.empty()) {
@@ -234,6 +247,11 @@ OwnedPtr<ParenType> ParserImpl::ParseParenType(
             ParseDiagnoseRefactor(DiagKindRefactor::parse_only_tuple_and_func_type_allow_type_parameter_name,
                 MakeRange(type->begin, type->begin + type->typeParameterName.size()), type->typeParameterName);
         builder.AddNote("only tuple type and function type support type parameter name");
+    }
+    if (type->modal.HasLocal()) {
+        DiagUnexpectedModal(MakeRange(type->modal.LocalBegin(), type->modal.LocalEnd()));
+        type->EnableAttr(Attribute::IS_BROKEN);
+        return MakeOwned<InvalidType>(lParenPos);
     }
     OwnedPtr<ParenType> pt = MakeOwned<ParenType>();
     pt->type = std::move(type);
@@ -290,6 +308,16 @@ OwnedPtr<AST::Type> ParserImpl::ParsePrefixType()
         while (prevSkipNL && Skip(TokenKind::NL)) {
         }
         optionType->end = baseType->end;
+        const Type* componentForModal = baseType.get();
+        if (baseType->astKind == ASTKind::PAREN_TYPE) {
+            componentForModal = StaticCast<ParenType>(baseType.get())->type.get();
+        }
+        if (componentForModal != nullptr && componentForModal->modal.HasLocal()) {
+            DiagUnexpectedModal(
+                MakeRange(componentForModal->modal.LocalBegin(), componentForModal->modal.LocalEnd()));
+            baseType->EnableAttr(Attribute::IS_BROKEN);
+            return MakeOwned<InvalidType>(optionType->begin);
+        }
         optionType->componentType = std::move(baseType);
         return optionType;
     } else {
@@ -302,14 +330,132 @@ OwnedPtr<AST::Type> ParserImpl::ParseType()
 {
     auto postType = ParsePrefixType();
     if (Seeing(TokenKind::ARROW)) {
-            if (postType->astKind == ASTKind::FUNC_TYPE) {
-                DiagRedundantArrowAfterFunc(*postType);
-                ConsumeUntilAny({TokenKind::RCURL, TokenKind::NL}, false);
-            } else {
-                DiagParseExpectedParenthis(postType);
-            }
+        if (postType->astKind == ASTKind::FUNC_TYPE) {
+            DiagRedundantArrowAfterFunc(*postType);
+            ConsumeUntilAny({TokenKind::RCURL, TokenKind::NL}, false);
+        } else {
+            DiagParseExpectedParenthesis(postType);
+        }
+    }
+    postType->modal = ParseModalInfo();
+    if (postType->modal) {
+        postType->end = postType->modal.End();
     }
     return postType;
+}
+
+// Parse a modal that may trail a type/expr:
+//   modal : '@' modeSpecifier ;
+ASTModalInfo ParserImpl::ParseModalInfo()
+{
+    if (!SeeingModalInfo()) {
+        return {};
+    }
+    Skip(TokenKind::AT);
+    ASTModalInfo modalInfo{};
+    modalInfo.SetAt(lastToken.Begin());
+    if (!ParseModeSpecifier(modalInfo)) {
+        return {};
+    }
+    if (!IsLocalModeEnabled()) {
+        DiagLocalModeDisabled(MakeRange(modalInfo.AtBegin(), modalInfo.End()));
+    }
+    return modalInfo;
+}
+
+bool ParserImpl::IsTokenAdjacent(const Token& first, const Token& second) const
+{
+    if (first.End() == second.Begin()) {
+        return true;
+    }
+    return lexer->HasTokens() && first.Begin() == second.Begin();
+}
+
+// Parse the mode specifier that follows the '@' (already consumed by the caller):
+//   modeSpecifier
+//       : '~' 'local'   // @~local  -> NOT
+//       | 'local' '!'   // @local!  -> FULL
+//       | 'local' '?'   // @local?  -> HALF
+//       ;
+// Contract: failure rolls back consumed tokens so the caller sees no advance.
+bool ParserImpl::ParseModeSpecifier(ASTModalInfo& out)
+{
+    // SeeingModalInfo detects the modal across the line break between '@' and
+    // the pair (e.g. '@\n local!=') via LookAheadSkipNL; consume the same NL
+    // here, otherwise the pair check below sees the NL and never matches.
+    while (Skip(TokenKind::NL)) {
+    }
+    ParserScope scope(*this);
+    bool hasTilde = false;
+    Position localBegin;
+    if (Seeing(TokenKind::BITNOT)) {
+        hasTilde = true;
+        localBegin = Peek().Begin();
+        Next();
+    }
+    if (!Seeing(TokenKind::IDENTIFIER) || Peek().Value() != LOCAL_MODE_SPECIFIER) {
+        scope.ResetParserScope();
+        return false;
+    }
+    if (hasTilde) {
+        if (!IsTokenAdjacent(lastToken, Peek())) {
+            scope.ResetParserScope();
+            return false;
+        }
+    } else {
+        localBegin = Peek().Begin();
+    }
+    Next();
+    if (hasTilde) {
+        out.SetLocal(ASTMode::NOT, localBegin);
+        return true;
+    }
+    if (Seeing(TokenKind::NOT)) {
+        if (!IsTokenAdjacent(lastToken, Peek())) {
+            scope.ResetParserScope();
+            return false;
+        }
+        Next();
+        out.SetLocal(ASTMode::FULL, localBegin);
+        return true;
+    }
+    // Split the adjacent '!=' of '@local!=' into the modal '!' and an '='.
+    if (Seeing(TokenKind::NOTEQ) && IsTokenAdjacent(lastToken, Peek())) {
+        Token notEq = Peek();
+        lookahead = Token(TokenKind::NOT, "!", notEq.Begin(), notEq.Begin() + 1);
+        Next();
+        lookahead = Token(TokenKind::ASSIGN, "=", notEq.Begin() + 1, notEq.End());
+        out.SetLocal(ASTMode::FULL, localBegin);
+        return true;
+    }
+    if (Seeing(TokenKind::QUEST)) {
+        if (!IsTokenAdjacent(lastToken, Peek())) {
+            scope.ResetParserScope();
+            return false;
+        }
+        Next();
+        out.SetLocal(ASTMode::HALF, localBegin);
+        return true;
+    }
+    scope.ResetParserScope();
+    return false;
+}
+
+// Seeing a ModalInfo advance, without consuming any token.
+bool ParserImpl::SeeingModalInfo()
+{
+    constexpr size_t MODAL_LOOKAHEAD = 2;
+    if (!Seeing(TokenKind::AT)) {
+        return false;
+    }
+    auto tokens = lexer->LookAheadSkipNL(MODAL_LOOKAHEAD);
+    if (tokens.size() < MODAL_LOOKAHEAD) {
+        return false;
+    }
+    // Shape is decided by the shared IsModalSpecifierPair; NOTEQ covers '@local!=':
+    // the '!' of the modal immediately followed by '=' (e.g. an initializer);
+    // ParseModeSpecifier splits the token.
+    return IsModalSpecifierPair(tokens.front(), tokens.back()) && IsTokenAdjacent(tokens.front(), tokens.back());
 }
 
 OwnedPtr<AST::RefType> ParserImpl::ParseRefType(bool onlyRef)
@@ -351,6 +497,10 @@ std::pair<bool, std::vector<OwnedPtr<AST::Type>>> ParserImpl::ParseTypeArguments
             }
             auto type = ParseType();
             if (type && !type->TestAttr(Attribute::IS_BROKEN)) {
+                if (type->modal.HasLocal()) {
+                    DiagUnexpectedModal(MakeRange(type->modal.LocalBegin(), type->modal.LocalEnd()));
+                    type->EnableAttr(Attribute::IS_BROKEN);
+                }
                 ret.emplace_back(std::move(type));
             }
         }, TokenKind::GT);

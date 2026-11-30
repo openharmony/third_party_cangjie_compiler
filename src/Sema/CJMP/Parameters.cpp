@@ -130,13 +130,11 @@ bool MPTypeCheckerImpl::MatchCJMPFunctionParameters(AST::FuncDecl& specificFunc,
     CJC_ASSERT_WITH_MSG(specificFunc.funcBody, "specific function must have a body");
 
     auto commonGenericsCount = commonFunc.GetGenericsCount();
-    auto specificGenericsCount = specificFunc.GetGenericsCount();
+    CJC_ASSERT_WITH_MSG(
+        commonGenericsCount == specificFunc.GetGenericsCount(),
+        "Function matching requires equal type parameter counts");
 
-    if (commonGenericsCount != specificGenericsCount) {
-        diag.Diagnose(
-            specificFunc, DiagKind::sema_generic_member_type_argument_different, specificFunc.identifier.Val());
-        return false;
-    } else if (commonGenericsCount > 0) {
+    if (commonGenericsCount > 0) {
         if (!MatchCJMPFunctionGenerics(specificFunc, commonFunc)) {
             return false;
         }
@@ -180,8 +178,8 @@ bool MPTypeCheckerImpl::MatchCJMPFunctionGenerics(AST::FuncDecl& specificFunc, A
     MapCJMPGenericTypeArgs(genericTyMap, commonFunc, specificFunc);
     if (!genericTyMap.empty()) {
         isGenericFuncMatch = false;
-        auto newCommonFuncTy = StaticCast<FuncTy*>(typeManager.GetInstantiatedTy(commonFunc.GetTy(), genericTyMap));
-        auto specificFuncTy = StaticCast<FuncTy*>(specificFunc.GetTy());
+        auto newCommonFuncTy = StaticCast<FuncTy>(typeManager.GetInstantiatedTy(commonFunc.GetTy(), genericTyMap).Ty());
+        auto specificFuncTy = StaticCast<FuncTy>(specificFunc.DataTy());
         if (typeManager.IsFuncTySubType(*specificFuncTy, *newCommonFuncTy)) {
             isGenericFuncMatch = true;
         }

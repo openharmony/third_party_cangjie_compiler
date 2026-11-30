@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "cangjie/Basic/Version.h"
 #include "cangjie/Driver/TempFileInfo.h"
 #include "cangjie/Option/OptionTable.h"
 #include "cangjie/Utils/FileUtil.h"
@@ -354,6 +355,12 @@ public:
     std::unordered_map<std::string, std::string> passedWhenKeyValue;
     std::vector<std::string> passedWhenCfgPaths;
 
+    bool IsCompatModeEnabled() const;
+    VersionInfo GetCompatVersion() const;
+    void SetCompatVersion(const VersionInfo& version);
+    static const std::vector<VersionInfo>& GetSupportedCompatVersions();
+    static bool IsSupportedCompatVersion(uint32_t major, uint32_t minor);
+
     /**
      * @brief Get the relative file path related to cache.
      *
@@ -594,6 +601,8 @@ public:
 
     bool enableEH = false; /** Whether support for effect handlers is enabled */
 
+    bool enableLocalMode = false; /** Whether support for local mode is enabled */
+
     MockMode mock = MockMode::DEFAULT; /**< Whether enable mocking. */
 
     DiagFormat diagFormat = DiagFormat::DEFAULT; /** Whether output diagnostic with color*/
@@ -660,6 +669,19 @@ public:
     bool enableCompileAsExe = false;
     bool ltoHideAllPkgs = false;
     std::optional<bool> emitStaticLibInLTO = std::nullopt;
+
+    /**
+     * @brief Checks whether the std module is statically linked.
+     *
+     * Static std is enabled by '--static-std', disabled by '--dy-std', and by
+     * default enabled for non-shared-library outputs.
+     *
+     * @return bool Returns true if std libraries are statically linked.
+     */
+    bool IsStaticStdLink() const
+    {
+        return linkStaticStd.value_or(outputMode != OutputMode::SHARED_LIB);
+    }
 
     /**
      * @brief Checks whether LTO is enabled.
@@ -869,6 +891,8 @@ public:
     bool printVersionOnly = false; /**< Whether print version only. */
 
     bool enableCoverage = false; /** < Whether instrument code to generate coverage info. */
+
+    bool enableCjPct = false; /**< Whether to enable PCT model-check mode (--cj-pct). */
 
     /// Whether to compile .cj.d files. Note that when true, .cj files are not processed.
     bool compileCjd{false};
@@ -1264,6 +1288,7 @@ private:
     void CollectOrderedInputFiles(ArgInstance& arg, uint64_t idx);
 
     std::vector<std::string> ltoVisiblePkgs;
+    std::optional<VersionInfo> compatVersion;
 };
 
 extern const std::unordered_map<GlobalOptions::OptimizationLevel, std::string> OPTIMIZATION_LEVEL_TO_BACKEND_OPTION;

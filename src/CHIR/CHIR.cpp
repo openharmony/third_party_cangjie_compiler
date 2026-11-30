@@ -45,6 +45,7 @@
 #include "cangjie/CHIR/Transformation/NoSideEffectMarker.h"
 #include "cangjie/CHIR/Transformation/ReplaceSrcCodeImportedVal.h"
 #include "cangjie/CHIR/Transformation/SanitizerCoverage.h"
+#include "cangjie/CHIR/Transformation/SetMemRegion.h"
 #include "cangjie/CHIR/Transformation/UpdateMemberVarPath.h"
 #include "cangjie/CHIR/Utils/CHIRPrinter.h"
 #include "cangjie/CHIR/Utils/Utils.h"
@@ -348,7 +349,7 @@ void ToCHIR::UselessAllocateElimination()
         return;
     }
     Utils::ProfileRecorder recorder("CHIR Opt", "UselessAllocateElimination");
-    UselessAllocateElimination::RunOnPackage(*chirPkg, opts.chirDebugOptimizer);
+    UselessAllocateElimination::RunOnPackage(*chirPkg, builder);
     DumpCHIRToFile("UselessAllocateElimination");
 }
 
@@ -402,12 +403,12 @@ void ToCHIR::Devirtualization()
 
 void ToCHIR::RedundantGetOrThrowElimination()
 {
-    if (!opts.enableChirRGetOrThrowE) {
+    if (!opts.IsCHIROptimizationLevelOverO2()) {
         return;
     }
     Utils::ProfileRecorder recorder("CHIR Opt", "RedundantGetOrThrowElimination");
-    auto rGetOrThrowE = CHIR::RedundantGetOrThrowElimination();
-    rGetOrThrowE.RunOnPackage(chirPkg, opts.chirDebugOptimizer);
+    auto rGetOrThrowE = CHIR::RedundantGetOrThrowElimination(builder);
+    rGetOrThrowE.RunOnPackage(chirPkg);
     DumpCHIRToFile("RedundantGetOrThrowElimination");
 }
 
@@ -606,7 +607,7 @@ void ToCHIR::RunSanitizerCoverage()
     }
     Utils::ProfileRecorder recorder("CHIR", "Sanitizer Coverage");
     auto sanCovOpt = CHIR::SanitizerCoverage(opts, builder);
-    sanCovOpt.RunOnPackage(chirPkg, diag, opts.chirDebugOptimizer);
+    sanCovOpt.RunOnPackage(chirPkg, diag);
     DumpCHIRToFile("Sanitizer_Coverage");
 }
 
@@ -617,7 +618,7 @@ void ToCHIR::RunUnitUnify()
     }
     Utils::ProfileRecorder recorder("CHIR Opt", "Unit Unify");
     auto unitUnify = CHIR::UnitUnify(builder);
-    unitUnify.RunOnPackage(chirPkg, opts.chirDebugOptimizer);
+    unitUnify.RunOnPackage(chirPkg);
     DumpCHIRToFile("Unit_Unify");
 }
 
@@ -644,6 +645,14 @@ void ToCHIR::RunOptimizationPass()
     RunArrayLambdaOpt();
     RunRedundantFutureOpt();
     RunGetRefToArrayElemOpt();
+}
+
+void ToCHIR::SetMemoryRegion()
+{
+    Utils::ProfileRecorder recorder("CHIR", "SetMemoryRegion");
+    auto setMemRegion = SetMemRegion(builder);
+    setMemRegion.RunOnPackage(*chirPkg);
+    DumpCHIRToFile("SetMemoryRegion");
 }
 
 bool ToCHIR::RunConstantEvaluation()
@@ -1307,13 +1316,16 @@ void ToCHIR::Canonicalization()
     // 7. create box type for recursion value type
     BoxRecursionValueType(*chirPkg, builder).Run();
 
+    // 8. set memory region
+    SetMemoryRegion();
+
     DumpCHIRToFile("Canonicalization");
 }
 
 bool ToCHIR::TranslateToCHIR(std::vector<const AST::Decl*>&& annoOnly)
 {
     Utils::ProfileRecorder recorder("CHIR", "AST to CHIR Translation");
-    std::unordered_map<AST::Ty*, Type*> typeMap;
+    std::unordered_map<AST::ModalTy, Type*> typeMap;
     CHIR::CHIRTypeCache chirTypeCache(typeMap);
     auto chirType = std::make_unique<CHIRType>(builder, chirTypeCache);
     auto ast2chirBuilder = AST2CHIR::AST2CHIRBuilder();

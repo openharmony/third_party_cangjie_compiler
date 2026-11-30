@@ -103,6 +103,12 @@ if(CANGJIE_ENABLE_SANITIZE_OPTION)
     add_compile_definitions(CANGJIE_ENABLE_SANITIZE_OPTION)
 endif()
 
+# The ArkTS interop target gate is compiled in only when the capability is enabled.
+option(CANGJIE_ENABLE_ARKTS_INTEROP "Enable the ArkTS interop capability" OFF)
+if(CANGJIE_ENABLE_ARKTS_INTEROP)
+    add_compile_definitions(CANGJIE_ENABLE_ARKTS_INTEROP)
+endif()
+
 set(CANGJIE_ASAN_SUPPORT OFF)
 set(CANGJIE_TSAN_SUPPORT OFF)
 set(CANGJIE_HWASAN_SUPPORT OFF)
@@ -164,6 +170,11 @@ endif()
 
 set(CANGJIE_CJ_SANCOV_USE_8BIT OFF)
 set(CANGJIE_BUILD_STDLIB_WITH_CJ_SANCOV OFF)
+
+option(CANGJIE_BUILD_STDLIB_WITH_COVERAGE "Whether bundled stdlib was built with gcov coverage instrumentation" OFF)
+if(CANGJIE_BUILD_STDLIB_WITH_COVERAGE)
+    add_compile_definitions(CANGJIE_BUILD_STDLIB_WITH_COVERAGE)
+endif()
 
 if(CANGJIE_BUILD_STDLIB_WITH_CJ_SANCOV)
     if((OHOS OR CMAKE_CROSSCOMPILING) OR WIN32)

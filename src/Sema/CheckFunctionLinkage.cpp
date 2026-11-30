@@ -21,6 +21,7 @@
 #include "cangjie/AST/Match.h"
 #include "cangjie/AST/Utils.h"
 #include "cangjie/Driver/StdlibMap.h"
+#include "cangjie/Frontend/CompilerInstance.h"
 
 using namespace Cangjie;
 using namespace AST;
@@ -28,7 +29,7 @@ using namespace AST;
 namespace {
 bool IsSpecialFunction(const FuncDecl& fd)
 {
-    if (fd.TestAnyAttr(Attribute::IMPORTED, Attribute::FOREIGN)) {
+    if (fd.TestAttr(Attribute::IMPORTED) || IsExternalForeign(fd)) {
         return true;
     }
     auto isGetCommandLineArgsFunc = fd.fullPackageName == CORE_PACKAGE_NAME && fd.identifier == GET_COMMAND_LINE_ARGS;
@@ -277,7 +278,7 @@ private:
     {
         srcExportedExprs.emplace(expr);
     }
-    void AddExportedTy(Ptr<Ty> ty)
+    void AddExportedTy(ModalTy ty)
     {
         if (visitedExportedTys.count(ty) == 0) {
             exportedTys.emplace(ty);
@@ -295,10 +296,10 @@ private:
     }
     const Package& pkg;
     std::unordered_set<Ptr<Decl>> srcExportedDecls; // Include FuncDecl and VarDecl.
-    std::unordered_set<Ptr<Ty>> exportedTys;
+    std::unordered_set<ModalTy> exportedTys;
     std::unordered_set<Ptr<Expr>> srcExportedExprs;
     std::unordered_set<Ptr<Decl>> visitedSrcExportedDecls;
-    std::unordered_set<Ptr<Ty>> visitedExportedTys;
+    std::unordered_set<ModalTy> visitedExportedTys;
 };
 
 /**
@@ -317,7 +318,7 @@ inline bool IsMemberInMemLayout(const Decl& member)
 void ExternalLinkageAnalyzer::PerformPublicType(const OwnedPtr<Decl>& decl)
 {
     if (decl->linkage == Linkage::INTERNAL ||
-        (decl->astKind == ASTKind::FUNC_DECL && decl->TestAttr(Attribute::FOREIGN))) {
+        (decl->astKind == ASTKind::FUNC_DECL && IsExternalForeign(*decl))) {
         return;
     }
     if (auto vd = DynamicCast<VarDecl>(decl.get()); vd && vd->isConst) {
@@ -466,15 +467,15 @@ void ExternalLinkageAnalyzer::AnalyzeExternalLinkageByExportedTy()
             continue;
         }
         if (ty->IsFunc()) {
-            auto funcTy = StaticCast<FuncTy>(ty);
+            auto funcTy = StaticCast<FuncTy*>(ty.Ty());
             for (auto paramTy : std::as_const(funcTy->paramTys)) {
                 AddExportedTy(paramTy);
             }
             AddExportedTy(funcTy->retTy);
         } else if (ty->IsGeneric()) {
-            auto genTy = StaticCast<GenericsTy>(ty);
+            auto genTy = StaticCast<GenericsTy*>(ty.Ty());
             for (auto up : std::as_const(genTy->upperBounds)) {
-                AddExportedTy(up);
+                AddExportedTy(ModalTy{up});
             }
         } else {
             for (auto tyArg : std::as_const(ty->typeArgs)) {
@@ -651,7 +652,8 @@ void TypeChecker::TypeCheckerImpl::AnalyzeFunctionLinkage(Package& pkg) const
     //       The above modifications are incompatible, and the action is postponed.
     std::unordered_map<std::string, Ptr<Decl>> privateDeclMap;
     IterateToplevelDecls(pkg, [this, &privateDeclMap](OwnedPtr<Decl>& decl) {
-        if (decl->IsNominalDecl() && decl->TestAttr(Attribute::PRIVATE) && decl->linkage != Linkage::INTERNAL) {
+        if ((decl->IsNominalDecl() || decl->IsBuiltIn()) && decl->TestAttr(Attribute::PRIVATE) &&
+            decl->linkage != Linkage::INTERNAL) {
             auto ret = privateDeclMap.emplace(decl->identifier.Val(), decl.get());
             if (!ret.second) {
                 auto builder = diag.DiagnoseRefactor(

@@ -339,8 +339,19 @@ llvm::Function* CGModule::DeclareLLVMFunction(const CHIR::Value& func, const CGF
     CJC_NULLPTR_CHECK(chirFuncTy);
     llvm::FunctionType* functionType =
         chirFuncTy->IsCFunc() ? cffi->GetCFuncType(*chirFuncTy) : cgFuncType.GetLLVMFunctionType();
+    auto symbolName = func.GetIdentifierWithoutPrefix();
+    // --cj-pct: redirect std.core's sleep imports to the stdx.unittest sleep
+    // (same signature; sleep on the virtual clock) at this declaration
+    // chokepoint — an import-level redirect is impossible (the implicit
+    // std.core.* import merges with explicit same-name imports). Only
+    // imports are redirected, never definitions: renaming a definition would
+    // duplicate the mirror's symbol.
+    if (cgCtx->GetCompileOptions().enableCjPct && symbolName == "_CNat5sleepHRNat8DurationE" &&
+        !func.IsFuncWithBody() && cgCtx->GetCurrentPkgName() != CORE_PACKAGE_NAME) {
+        symbolName = GetPCTDispatcherSymbol("11pctSleepDurHRNat8DurationE");
+    }
     auto function = llvm::cast<llvm::Function>(
-        module->getOrInsertFunction(func.GetIdentifierWithoutPrefix(), functionType).getCallee());
+        module->getOrInsertFunction(symbolName, functionType).getCallee());
     if (func.TestAttr(CHIR::Attribute::NO_INLINE)) {
         function->addFnAttr(llvm::Attribute::NoInline);
     }
@@ -532,6 +543,10 @@ llvm::GlobalVariable* CGModule::GeneratePrivateUnnamedAddrConstant(
 {
     auto type = constVal->getType();
     auto res = llvm::cast<llvm::GlobalVariable>(module->getOrInsertGlobal(name, type));
+    if (res->hasInitializer()) {
+        return res;
+    }
+
     res->setConstant(true);
     res->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
     AddLinkageTypeMetadata(*res, llvm::GlobalValue::PrivateLinkage, false);
