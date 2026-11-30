@@ -66,9 +66,10 @@ inline const std::string OBJECT_NAME = "Object";
 inline const std::string OCOBJECT_NAME = "NSObject";
 inline const std::string CTYPE_NAME = "CType";
 inline const std::string RAW_ARRAY_NAME = "RawArray";
-constexpr std::string_view CPOINTER_NAME{"CPointer"};
-constexpr std::string_view CSTRING_NAME{"CString"};
-constexpr std::string_view CFUNC_NAME{"CFunc"};
+constexpr std::string_view CPOINTER_NAME = "CPointer";
+constexpr std::string_view CSTRING_NAME = "CString";
+constexpr std::string_view COPY_NAME = "Copyable";
+constexpr std::string_view CFUNC_NAME = "CFunc";
 inline const std::string VARRAY_NAME = "VArray";
 inline const std::string TOSTRING_NAME = "ToString";
 
@@ -98,9 +99,21 @@ inline constexpr const char REFLECT_PACKAGE_NAME[] = "std.reflect";
 inline constexpr const char REF_PACKAGE_NAME[] = "std.ref";
 inline constexpr const char EFFECT_INTERNALS_PACKAGE_NAME[] = "stdx.effect";
 inline constexpr const char EFFECT_PACKAGE_NAME[] = "stdx.effect";
+// --cj-pct PCT framework packages, outside the std builtin registry: their cjo
+// must resolve via --import-path and their library be linked explicitly
+// (-lstdx.unittest.concurrent).
+inline constexpr const char PCT_CONCURRENT_PACKAGE_NAME[] = "stdx.unittest.concurrent";
+// --cj-pct import-remap target: the PCT-instrumented mirror of std.sync.
+inline constexpr const char PCT_SYNC_PACKAGE_NAME[] = "stdx.unittest.sync";
 
 // Standard library class name
 inline const std::string STD_LIB_ARRAY = "Array";
+inline const std::string STD_LIB_EXTERN = "Extern";
+inline const std::string STD_LIB_EXTERN_PAYLOAD = "payload";
+inline const std::string STD_LIB_GET_EXTERN = "getExtern";
+inline const std::string STD_LIB_SET_EXTERN = "setExtern";
+inline const std::string STD_LIB_TO_EXTERN = "toExtern";
+inline const std::string STD_LIB_FOREIGN_RUNTIME = "ForeignRuntime";
 inline const std::string STD_LIB_FUTURE = "Future";
 inline const std::string STD_LIB_MONITOR = "Monitor";
 inline const std::string STD_LIB_MUTEX = "Mutex";

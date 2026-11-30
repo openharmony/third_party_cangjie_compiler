@@ -1,4 +1,4 @@
-// Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 // This source file is part of the Cangjie project, licensed under Apache-2.0
 // with Runtime Library Exception.
 //
@@ -13,8 +13,11 @@
 
 #include "ParserImpl.h"
 
+#include <algorithm>
+
 #include "cangjie/AST/AttributePack.h"
 #include "cangjie/AST/Match.h"
+#include "cangjie/AST/Types.h"
 #include "cangjie/AST/Utils.h"
 #include "cangjie/AST/Walker.h"
 #include "cangjie/Parse/ParseModifiersRules.h"
@@ -26,6 +29,31 @@ using namespace AST;
 
 namespace {
 constexpr std::string_view ELLIPSIS("...");
+
+// The access-modifier x FOREIGN conflict is lifted only on declarations
+// carrying the @ArkTS annotation, so the class/interface/function handlers
+// compute this flag from their annotations (which are still intact here: they
+// are moved into the declaration only after the modifier check) and forward it
+// to CheckDeclModifiers.
+bool HasArkTSAnnotation(const std::vector<OwnedPtr<AST::Annotation>>& annos)
+{
+    return std::any_of(annos.begin(), annos.end(),
+        [](const OwnedPtr<AST::Annotation>& anno) { return anno->kind == AnnotationKind::ARKTS; });
+}
+
+// Bodyless 'init' member of an @ArkTS foreign class-like (such constructors
+// are declared without bodies). The
+// enclosing declaration is tested because the member itself carries neither
+// marker at parse time: FOREIGN reaches members only through Sema's owner
+// propagation (DeclAttributeChecker::SetCommonAttributes), and the @ArkTS
+// annotation stays on the class-like. outerDecl is already set when this runs:
+// SetMemberParentInheritableDecl precedes CheckInitCtorDeclBody in
+// ParseClassBody, and the class-like enables FOREIGN before parsing its body.
+bool IsArkTSForeignClassLikeMember(const Decl& member)
+{
+    return member.outerDecl != nullptr && member.outerDecl->IsClassLikeDecl() &&
+        member.outerDecl->TestAttr(Attribute::FOREIGN) && member.outerDecl->HasAnno(AnnotationKind::ARKTS);
+}
 } // namespace
 
 ParserImpl::DeclHandler ParserImpl::LookupDeclHandler(TokenKind kind)
@@ -92,6 +120,16 @@ OwnedPtr<Decl> ParserImpl::ParseDecl(ScopeKind scopeKind, std::set<Modifier> mod
     if (SeeingMacroCallDecl()) {
         return ParseMacroCall<MacroExpandDecl>(scopeKind, modifiers, std::move(annos));
     }
+    if (SeeingModalInfo() && scopeKind == ScopeKind::FUNC_BODY) {
+        auto ret = ParseFuncDecl(scopeKind, modifiers, std::move(annos));
+        if (HasModifier(modifiers, TokenKind::CONST) && ret->astKind == ASTKind::FUNC_DECL) {
+            StaticCast<FuncDecl&>(*ret).isConst = true;
+        }
+        SetDeclBeginPos(*ret);
+        mpImpl->CheckCJMPDecl(*ret);
+        SetBeginToAnnotationsBegin(*ret, annos);
+        return ret;
+    }
     auto tokenKind = Peek().kind;
     if (auto handler = LookupDeclHandler(tokenKind)) {
         auto ret = (this->*handler)(scopeKind, modifiers, std::move(annos));
@@ -136,7 +174,11 @@ OwnedPtr<Decl> ParserImpl::ParseDecl(ScopeKind scopeKind, std::set<Modifier> mod
     DiagExpectedDeclaration(scopeKind);
 
     ret->EnableAttr(Attribute::IS_BROKEN);
-    ImplementConsumeStrategy(scopeKind);
+    if (scopeKind == ScopeKind::TOPLEVEL && SeeingModalInfo()) {
+        ConsumeUntilAny({TokenKind::NL, TokenKind::SEMI}, false);
+    } else {
+        ImplementConsumeStrategy(scopeKind);
+    }
     SetBeginToAnnotationsBegin(*ret, annos);
     ret->end = lastToken.End();
     return ret;
@@ -235,6 +277,12 @@ OwnedPtr<Decl> ParserImpl::ParseVarOrLetOrConst(ScopeKind scopeKind,
         ConsumeUntil(TokenKind::NL);
     }
     ret->annotations = std::move(annos);
+    if (ret->astKind == ASTKind::VAR_DECL && HasArkTSAnnotation(ret->annotations)) {
+        // The CJO writer exports the @ArkTS annotation and its options only for
+        // declarations carrying this attribute; a non-foreign exported variable
+        // would otherwise lose them across a package boundary.
+        ret->EnableAttr(Attribute::ARKTS);
+    }
     if (scopeKind == ScopeKind::TOPLEVEL) {
         ret->EnableAttr(Attribute::GLOBAL);
     }
@@ -300,6 +348,11 @@ OwnedPtr<Decl> ParserImpl::ParseVarDecl(
     }
     ret->modifiers.insert(modifiers.begin(), modifiers.end());
     CheckVarDeclModifiers(modifiers, ret.get(), scopeKind, keyToken);
+    if ((scopeKind == ScopeKind::CLASS_BODY || scopeKind == ScopeKind::STRUCT_BODY) &&
+        !HasModifier(modifiers, TokenKind::STATIC) && ret->type && ret->type->modal.HasLocal()) {
+        DiagUnexpectedModal(MakeRange(ret->type->modal.LocalBegin(), ret->type->modal.LocalEnd()));
+    }
+
     return ret;
 }
 
@@ -325,6 +378,9 @@ void ParserImpl::ParseTypeAndExpr(Ptr<VarDeclAbstract> const ret)
 void ParserImpl::CheckGetterAnnotations(std::vector<OwnedPtr<Annotation>>& annos, const Ptr<Node> getter)
 {
     for (auto& anno : std::as_const(annos)) {
+        if (!experimentalMode && IsArkTSOnlyAnnotationKind(anno->kind)) {
+            continue;
+        }
         DiagUnexpectedAnnoOn(*anno, getter->begin, anno->identifier, "get");
     }
 }
@@ -332,6 +388,9 @@ void ParserImpl::CheckGetterAnnotations(std::vector<OwnedPtr<Annotation>>& annos
 void ParserImpl::CheckSetterAnnotations(std::vector<OwnedPtr<Annotation>>& annos, const Ptr<Node> setter)
 {
     for (auto& anno : std::as_const(annos)) {
+        if (!experimentalMode && IsArkTSOnlyAnnotationKind(anno->kind)) {
+            continue;
+        }
         if (anno->kind != AnnotationKind::DEPRECATED) {
             DiagUnexpectedAnnoOn(*anno, setter->begin, anno->identifier, "set");
         }
@@ -416,6 +475,22 @@ OwnedPtr<FuncDecl> ParserImpl::ParsePropMemberDecl(const std::set<AST::Modifier>
         ret->funcBody = ParseFuncBody(ScopeKind::PROP_MEMBER_SETTER_BODY);
     } else {
         ret->funcBody = ParseFuncBody(ScopeKind::PROP_MEMBER_GETTER_BODY);
+    }
+    // Prop getter/setter parameter lists are parsed above on a path that
+    // never reaches FFIParserImpl::CheckFuncSignature, so the ArkTS
+    // rest-parameter placement check runs here directly. The prop-member
+    // scope kind resolves the enclosing class-like through the parser chain
+    // (this declaration hangs off the PropDecl; IsArkTSForeignClassMember
+    // accepts exactly that chain shape), and the member's own annotations
+    // are attached by the caller (ParsePropBody), so an empty list is passed
+    // - a getter/setter never carries FOREIGN or @ArkTS itself.
+
+    // The accepting half is unreachable today: member props of an @ArkTS
+    // foreign class-like cannot provide accessors, so no setter formal
+    // is ever checked here; kept for future accessor support.
+    if (ffiParser->ArkTS().CarriesRestParam(ret->funcBody.get())) {
+        ffiParser->ArkTS().CheckRestParamPlacement(*ret, {},
+            isGetter ? ScopeKind::PROP_MEMBER_GETTER_BODY : ScopeKind::PROP_MEMBER_SETTER_BODY);
     }
     if (!ret->funcBody->body) {
         DiagMissingBody(!ret->identifier.Valid() ? "" : "function", " '" + ret->identifier + "'", lastToken.End());
@@ -519,11 +594,17 @@ void ParserImpl::CheckInitCtorDeclBody(FuncDecl& ctor)
         // constructor in java mirror should not have body.
         return;
     }
+    // Constructors of an @ArkTS foreign class may be declared without a
+    // body; the exemption is gated on the enclosing class so ordinary
+    // bodyless constructors keep the diagnostic below.
+    if (IsArkTSForeignClassLikeMember(ctor)) {
+        return;
+    }
 
     auto& fb = ctor.funcBody;
     if (!fb || !fb->body) {
         DiagMissingBody("constructor", "", ctor.end);
-        if (!parseDeclFile) {
+        if (!IsParsingDeclFile()) {
             ctor.EnableAttr(Attribute::HAS_BROKEN);
         }
     }
@@ -839,8 +920,10 @@ void ParserImpl::ParseFuncDeclAnnos(std::vector<OwnedPtr<AST::Annotation>>& anno
 {
     funcDecl.annotations = std::move(annos);
     for (auto& it : funcDecl.annotations) {
+        if (it->kind == AnnotationKind::ARKTS) {
+            funcDecl.EnableAttr(Attribute::ARKTS);
+        }
         if (it->kind == AnnotationKind::INTRINSIC) {
-            CheckIntrinsicFunc(funcDecl);
             funcDecl.EnableAttr(Attribute::INTRINSIC);
         }
         if (it->kind == AnnotationKind::NUMERIC_OVERFLOW) {
@@ -942,7 +1025,7 @@ OwnedPtr<FuncDecl> ParserImpl::ParseFinalizer(
     ParseFuncDeclAnnos(annos, *funcDecl);
     if (!funcDecl->funcBody || !funcDecl->funcBody->body) {
         DiagMissingBody("finalizer", "", funcDecl->end);
-        if (!parseDeclFile) {
+        if (!IsParsingDeclFile()) {
             funcDecl->EnableAttr(Attribute::HAS_BROKEN);
         }
     }
@@ -973,6 +1056,19 @@ OwnedPtr<FuncDecl> ParserImpl::ParseConstructor(
     Next();
     CheckDeclarationInScope(scopeKind, DefKind::CONSTRUCTOR);
     funcDecl->funcBody = ParseFuncBody(scopeKind);
+    if (HasModifier(modifiers, TokenKind::STATIC) && funcDecl->funcBody &&
+        funcDecl->funcBody->paramLists[0]->thisParam) {
+        DiagThisParamNotAllowed(*funcDecl->funcBody->paramLists[0]->thisParam);
+        funcDecl->EnableAttr(Attribute::IS_BROKEN);
+    }
+    // The constructor parameter list is parsed above and never reaches
+    // FFIParserImpl::CheckFuncSignature (only ParseFuncDecl does), so the
+    // ArkTS rest-parameter placement check runs here directly - before
+    // CheckVariableParams below may erase a '...' parameter, mirroring the
+    // ParseFuncDecl ordering (CheckFuncSignature precedes CheckFuncBody).
+    if (ffiParser->ArkTS().CarriesRestParam(funcDecl->funcBody.get())) {
+        ffiParser->ArkTS().CheckRestParamPlacement(*funcDecl, annos, scopeKind);
+    }
 
     auto initAttrs = CheckDeclModifiers(modifiers, scopeKind, DefKind::CONSTRUCTOR);
     for (auto& it : initAttrs) {
@@ -1029,6 +1125,17 @@ OwnedPtr<PrimaryCtorDecl> ParserImpl::ParsePrimaryConstructor(
         primaryCtorDecl->funcBody = ParseFuncBody(ScopeKind::PRIMARY_CONSTRUCTOR_BODY_FOR_STRUCT);
         CheckVariableParams(*primaryCtorDecl);
         primaryCtorDecl->EnableAttr(Attribute::IN_STRUCT);
+    }
+    // Same direct routing for the primary constructor parameter list (a
+    // PrimaryCtorDecl is not a FuncDecl, so the PrimaryCtorDecl overload of
+    // the ArkTS rest-parameter placement check is used). CheckVariableParams
+    // above never erases a parameter for primary constructors, so this runs
+    // on the list exactly as written.
+    // The accepting half is unreachable today: an @ArkTS foreign class
+    // never declares a primary constructor, so ordinary classes' rest
+    // formals only ever reach this call as rejections.
+    if (ffiParser->ArkTS().CarriesRestParam(primaryCtorDecl->funcBody.get())) {
+        ffiParser->ArkTS().CheckRestParamPlacement(*primaryCtorDecl, annos, scopeKind);
     }
     primaryCtorDecl->EnableAttr(Attribute::CONSTRUCTOR);
     auto initAttrs = CheckDeclModifiers(modifiers, scopeKind, DefKind::PRIMARY_CONSTRUCTOR);
@@ -1189,7 +1296,11 @@ OwnedPtr<Decl> ParserImpl::ParseEnumConstructor(
         DiagExpectNoModifier(firstMod);
     }
     for (auto& anno : annos) {
-        if (!(anno->kind == AnnotationKind::WHEN || anno->kind == AnnotationKind::DEPRECATED)) {
+        if (!experimentalMode && IsArkTSOnlyAnnotationKind(anno->kind)) {
+            continue;
+        }
+        if (!(anno->kind == AnnotationKind::WHEN || anno->kind == AnnotationKind::DEPRECATED ||
+            anno->kind == AnnotationKind::ARKTS_RAW_VALUE)) {
             DiagUnexpectedAnnoOn(*annos[0], caseIdentPos, annos[0]->identifier, caseIdent);
         }
     }
@@ -1231,6 +1342,11 @@ OwnedPtr<Decl> ParserImpl::ParseEnumConstructorWithArgs(const Token& id, PtrVect
     funcBody->begin = funcParamList->begin;
     funcBody->paramLists.emplace_back(std::move(funcParamList));
     funcBody->end = lastToken.End();
+    for (auto& param : funcBody->paramLists[0]->params) {
+        if (param->type->modal.HasLocal()) {
+            DiagUnexpectedModal(MakeRange(param->type->modal.LocalBegin(), param->type->modal.LocalEnd()));
+        }
+    }
 
     OwnedPtr<FuncDecl> ret = MakeOwned<FuncDecl>();
     ret->identifier = ParseIdentifierFromName(id.Value(), id.Begin(), id.End(), id.Length());
@@ -1268,6 +1384,10 @@ void ParserImpl::ParseInheritedTypes(InheritableDecl& decl)
     decl.upperBoundPos = lastToken.Begin();
     while (true) {
         auto interfaceType = ParseType();
+        if (interfaceType->modal.HasLocal()) {
+            DiagUnexpectedModal(MakeRange(interfaceType->modal.LocalBegin(), interfaceType->modal.LocalEnd()));
+            decl.EnableAttr(Attribute::HAS_BROKEN);
+        }
         if (auto ref = AST::As<ASTKind::REF_TYPE>(interfaceType.get()); ref && ref->ref.identifier == decl.identifier) {
             DiagDeclCannotInheritTheirSelf(decl, *ref);
         } else if (Is<RefType>(interfaceType.get()) || Is<QualifiedType>(interfaceType.get())) {
@@ -1376,12 +1496,16 @@ OwnedPtr<ClassDecl> ParserImpl::ParseClassDecl(
     ret->identifier = ExpectIdentifierWithPos(*ret);
     ParseInterfaceDeclOrClassDeclGeneric(*ret);
     CheckDeclarationInScope(scopeKind, DefKind::CLASS);
-    auto attrs = CheckDeclModifiers(modifiers, scopeKind, DefKind::CLASS);
+    // Lift the access x FOREIGN conflict for @ArkTS declarations.
+    auto attrs = CheckDeclModifiers(modifiers, scopeKind, DefKind::CLASS, HasArkTSAnnotation(annos));
     for (auto& it : attrs) {
         ret->EnableAttr(it);
     }
     ret->modifiers.insert(modifiers.begin(), modifiers.end());
     ret->annotations = std::move(annos);
+    if (HasArkTSAnnotation(ret->annotations)) {
+        ret->EnableAttr(Attribute::ARKTS);
+    }
     ffiParser->CheckClassLikeSignature(*ret, ret->annotations);
     // Used to parse nested classDecl or primary ctor decl.
     SetPrimaryDecl(ret->identifier, ret->identifier.IsRaw());
@@ -1403,12 +1527,16 @@ OwnedPtr<InterfaceDecl> ParserImpl::ParseInterfaceDecl(
     ret->identifier = ExpectIdentifierWithPos(*ret);
     ParseInterfaceDeclOrClassDeclGeneric(*ret);
     CheckDeclarationInScope(scopeKind, DefKind::INTERFACE);
-    auto attrs = CheckDeclModifiers(modifiers, scopeKind, DefKind::INTERFACE);
+    // Lift the access x FOREIGN conflict for @ArkTS declarations.
+    auto attrs = CheckDeclModifiers(modifiers, scopeKind, DefKind::INTERFACE, HasArkTSAnnotation(annos));
     for (auto& it : attrs) {
         ret->EnableAttr(it);
     }
     ret->modifiers.insert(modifiers.begin(), modifiers.end());
     ret->annotations = std::move(annos);
+    if (HasArkTSAnnotation(ret->annotations)) {
+        ret->EnableAttr(Attribute::ARKTS);
+    }
     ffiParser->CheckClassLikeSignature(*ret, ret->annotations);
     ret->body = ParseInterfaceBody(*ret);
     ret->end = lastToken.End();
@@ -1504,7 +1632,18 @@ OwnedPtr<EnumDecl> ParserImpl::ParseEnumDecl(
     ret->begin = lookahead.Begin();
     ret->keywordPos = lookahead.Begin();
     CheckDeclarationInScope(scopeKind, DefKind::ENUM);
-    auto attrs = CheckDeclModifiers(modifiers, scopeKind, DefKind::ENUM);
+    // Match class/interface: an @ArkTS-annotated enum declaration also needs the
+    // access x FOREIGN conflict waived, so the preset `@ArkTS public foreign enum`
+    // spelling parses. `annos` has already been moved into ret->annotations, so
+    // read it from there.
+    const bool arktsEnum = HasArkTSAnnotation(ret->annotations);
+    if (arktsEnum) {
+        // The CJO writer keys the annotation and option export on this
+        // attribute; without it a non-foreign @ArkTS enum loses its options
+        // across a package boundary.
+        ret->EnableAttr(Attribute::ARKTS);
+    }
+    auto attrs = CheckDeclModifiers(modifiers, scopeKind, DefKind::ENUM, arktsEnum);
     for (auto& it : attrs) {
         ret->EnableAttr(it);
     }
@@ -1613,6 +1752,10 @@ void ParserImpl::ParseStructInheritedTypes(StructDecl& structDecl)
 {
     while (true) {
         auto interfaceType = ParseType();
+        if (interfaceType->modal.HasLocal()) {
+            DiagUnexpectedModal(MakeRange(interfaceType->modal.LocalBegin(), interfaceType->modal.LocalEnd()));
+            structDecl.EnableAttr(Attribute::HAS_BROKEN);
+        }
         if (Is<RefType>(interfaceType.get()) || Is<QualifiedType>(interfaceType.get())) {
             structDecl.inheritedTypes.emplace_back(std::move(interfaceType));
         } else {
@@ -1664,6 +1807,10 @@ OwnedPtr<TypeAliasDecl> ParserImpl::ParseTypeAlias(
     // Example: In typealias A<T> = C<T,Int32>, if T is constrained in type C's decl, the constraint should be
     // added to T for type A in a later compiler phase.
     ret->type = ParseType();
+    if (ret->type->modal.HasLocal()) {
+        DiagUnexpectedModal(MakeRange(ret->type->modal.LocalBegin(), ret->type->modal.LocalEnd()));
+        ret->EnableAttr(Attribute::HAS_BROKEN);
+    }
     ret->end = lastToken.End();
     return ret;
 }
@@ -1695,7 +1842,12 @@ OwnedPtr<ExtendDecl> ParserImpl::ParseExtendDecl(
             if (lastToken.kind == TokenKind::BITAND) {
                 ret->inheritedTypes.back()->bitAndPos = lastToken.Begin();
             }
-            ret->inheritedTypes.push_back(ParseType());
+            auto interfaceType = ParseType();
+            if (interfaceType->modal.HasLocal()) {
+                DiagUnexpectedModal(MakeRange(interfaceType->modal.LocalBegin(), interfaceType->modal.LocalEnd()));
+                ret->EnableAttr(Attribute::HAS_BROKEN);
+            }
+            ret->inheritedTypes.push_back(std::move(interfaceType));
         } while (Skip(TokenKind::BITAND));
     }
     if (Skip(TokenKind::WHERE)) { // Generic constraints.
@@ -1712,7 +1864,7 @@ void ParserImpl::SetUnsafe(Ptr<Node> node, const std::set<Modifier>& modifiers)
     auto iter = std::find_if(modifiers.begin(), modifiers.end(), [](auto& mod) {
         return mod.modifier == TokenKind::UNSAFE;
     });
-    if (!IsUnsafeBackend(backend) && iter != modifiers.end()) {
+    if (!IsUnsafeBackend(GetBackend()) && iter != modifiers.end()) {
         DiagUnsafeWillBeIgnored(*iter);
         return;
     }
@@ -1800,6 +1952,10 @@ bool ParserImpl::ParseGenericUpperBound(const OwnedPtr<GenericConstraint>& gener
             genericConstraint->bitAndPos.push_back(lastToken.Begin());
         }
         auto upperBound = ParseType();
+        if (upperBound->modal.HasLocal()) {
+            DiagUnexpectedModal(MakeRange(upperBound->modal.LocalBegin(), upperBound->modal.LocalEnd()));
+            genericConstraint->EnableAttr(Attribute::HAS_BROKEN);
+        }
         if (!upperBound->TestAttr(Attribute::IS_BROKEN) && upperBound->astKind != ASTKind::THIS_TYPE) {
             genericConstraint->upperBounds.push_back(std::move(upperBound));
         } else {
@@ -1869,11 +2025,6 @@ void ParserImpl::ParseModifiers(std::set<Modifier>& modifiers)
     }
 }
 
-bool ParserImpl::HasModifier(const std::set<Modifier>& modifiers, TokenKind tk)
-{
-    return Utils::In(modifiers, [&](const auto& mod) { return mod.modifier == tk; });
-}
-
 bool ParserImpl::HasAnnotation(const PtrVector<Annotation>& annos, AnnotationKind ak)
 {
     return Utils::In(annos, [&](const auto& anno) { return anno->kind == ak; });
@@ -1933,6 +2084,9 @@ OwnedPtr<MainDecl> ParserImpl::ParseMainDecl(
         AnnotationKind::C,
     };
     for (auto& anno : annos) {
+        if (!experimentalMode && IsArkTSOnlyAnnotationKind(anno->kind)) {
+            continue;
+        }
         if (std::find(annoOnMain.begin(), annoOnMain.end(), anno->kind) == annoOnMain.end()) {
             DiagUnexpectedAnnoOn(*annos[0], ret->identifier.Begin(), annos[0]->identifier.Val(), ret->identifier.Val());
         }
@@ -1949,20 +2103,47 @@ OwnedPtr<MainDecl> ParserImpl::ParseMainDecl(
     return ret;
 }
 
-OwnedPtr<FuncDecl> ParserImpl::ParseFuncDecl(
+// ArkTS foreign path, before -> after: tokens/annotations for `foreign func f`
+// become a FuncDecl with FOREIGN/source modifiers, original signature and null
+// FuncBody.body. The modifier check keeps FOREIGN in the set, so its conflicts
+// are reported; the @ArkTS relaxation exempts the visibility pair on a function
+// except PRIVATE. PrepareTypeCheck later turns this declaration into a CJ
+// wrapper and LowerArkTSForeignFunctions fills its body.
+OwnedPtr<AST::FuncDecl> ParserImpl::ParseFuncDecl(
     ScopeKind scopeKind, const std::set<Modifier>& modifiers, PtrVector<Annotation> annos)
 {
     OwnedPtr<FuncDecl> ret = MakeOwned<FuncDecl>();
     ChainScope cs(*this, ret.get());
 
+    if ((scopeKind == ScopeKind::FUNC_BODY || scopeKind == ScopeKind::UNKNOWN_SCOPE) && SeeingModalInfo()) {
+        ret->modal = ParseModalInfo();
+        ret->begin = ret->modal.AtBegin();
+    }
     ret->keywordPos = lookahead.Begin();
-    ret->begin = lookahead.Begin();
-    Next();
+    if (ret->begin == INVALID_POSITION) {
+        ret->begin = lookahead.Begin();
+    }
+    if (Seeing(TokenKind::FUNC)) {
+        Next();
+        // With a modal (`@local! func`), the token following the modal may not
+        // be the 'func' keyword itself (e.g. when separated by a line break),
+        // so re-anchor keywordPos to the actually consumed FUNC token.
+        if (ret->modal.HasLocal()) {
+            ret->keywordPos = lastToken.Begin();
+        }
+    } else {
+        ret->EnableAttr(Attribute::IS_BROKEN);
+    }
     if (forImport && scopeKind == ScopeKind::CLASS_BODY && HasModifier(modifiers, TokenKind::MUT)) {
         // For import: funcdecl with Mut modifier only allow in interface.
         scopeKind = ScopeKind::INTERFACE_BODY;
     }
-    auto attrs = CheckDeclModifiers(modifiers, scopeKind, DefKind::FUNC);
+    // The @ArkTS relaxation is forwarded beside the untouched modifiers: only
+    // an @ArkTS declaration may spell FOREIGN together with a visibility, and
+    // on a function PRIVATE x FOREIGN still conflicts.
+    auto attrs = CheckDeclModifiers(
+        ffiParser->ArkTS().PrepareForeignFunctionModifiers(scopeKind, modifiers, annos, *ret),
+        scopeKind, DefKind::FUNC, HasAnnotation(annos, AnnotationKind::ARKTS));
     for (auto& it : attrs) {
         ret->EnableAttr(it);
     }
@@ -1989,7 +2170,11 @@ OwnedPtr<FuncDecl> ParserImpl::ParseFuncDecl(
         // No need to skip Java foreign explicitly because it cannot be a function (only classes/interfaces)
         SetUnsafe(ret.get(), modifiers);
     }
-    ffiParser->CheckFuncSignature(*ret, annos);
+    if (HasModifier(modifiers, TokenKind::STATIC) && ret->funcBody && ret->funcBody->paramLists[0]->thisParam) {
+        DiagThisParamNotAllowed(*ret->funcBody->paramLists[0]->thisParam);
+        ret->EnableAttr(Attribute::IS_BROKEN);
+    }
+    ffiParser->CheckFuncSignature(*ret, annos, scopeKind);
     ParseFuncDeclAnnos(annos, *ret);
     CheckFuncBody(scopeKind, *ret);
     if (ret->funcBody) {
@@ -2035,8 +2220,8 @@ void ParserImpl::CheckFuncBody(ScopeKind scopeKind, FuncDecl& decl)
         Check here if a function could be abstract,
         and when the outerDecl will be known - clarify it for mirrors / common declarations
      */
-    if (fb && !fb->body && !parseDeclFile && scopeKind != ScopeKind::UNKNOWN_SCOPE
-        && !decl.TestAnyAttr(Attribute::FOREIGN, Attribute::INTRINSIC, Attribute::OBJ_C_FOREIGN)) {
+    if (fb && !fb->body && !IsParsingDeclFile() && scopeKind != ScopeKind::UNKNOWN_SCOPE &&
+        !decl.TestAnyAttr(Attribute::FOREIGN, Attribute::INTRINSIC, Attribute::OBJ_C_FOREIGN)) {
         if (CanBeAbstract(decl, scopeKind)) {
             decl.EnableAttr(Attribute::ABSTRACT);
         } else if (!fb->TestAttr(Attribute::HAS_BROKEN) && !inClassLikeScope && !decl.TestAttr(Attribute::COMMON)) {
@@ -2310,6 +2495,32 @@ OwnedPtr<FuncBody> ParserImpl::ParseFuncBody(ScopeKind scopeKind)
     return ret;
 }
 
+OwnedPtr<ThisParam> ParserImpl::ParseThisParam()
+{
+    Skip(TokenKind::THIS);
+    OwnedPtr<ThisParam> ret = MakeOwned<ThisParam>();
+    ret->begin = lastToken.Begin();
+    ret->thisPos = lastToken.Begin();
+    ret->modal = ParseModalInfo();
+    ret->end = lastToken.End();
+    return ret;
+}
+
+static bool CanUseThisParam(ScopeKind scopeKind)
+{
+    return scopeKind != ScopeKind::TOPLEVEL && scopeKind != ScopeKind::MAIN_BODY &&
+        scopeKind != ScopeKind::ENUM_CONSTRUCTOR && scopeKind != ScopeKind::FUNC_BODY &&
+        scopeKind != ScopeKind::PRIMARY_CONSTRUCTOR_FUNC_PARAM &&
+        scopeKind != ScopeKind::PRIMARY_CONSTRUCTOR_BODY_FOR_CLASS &&
+        scopeKind != ScopeKind::PRIMARY_CONSTRUCTOR_BODY_FOR_STRUCT &&
+        scopeKind != ScopeKind::MACRO_BODY;
+}
+
+void ParserImpl::DiagThisParamNotAllowed(const ThisParam& thisParam)
+{
+    ParseDiagnoseRefactor(DiagKindRefactor::parse_unexpected_this_param, thisParam);
+}
+
 void ParserImpl::ParseFuncParameters(const ScopeKind& scopeKind, FuncBody& fb)
 {
     if (Seeing(TokenKind::LPAREN)) {
@@ -2320,6 +2531,10 @@ void ParserImpl::ParseFuncParameters(const ScopeKind& scopeKind, FuncBody& fb)
                 (void)fb.paramLists.emplace_back(ParseParameterList(scopeKind));
             } else {
                 (void)fb.paramLists.emplace_back(ParseParameterList());
+            }
+            if (!CanUseThisParam(scopeKind) && fb.paramLists.back()->thisParam) {
+                DiagThisParamNotAllowed(*fb.paramLists.back()->thisParam);
+                fb.paramLists.back()->thisParam->EnableAttr(Attribute::IS_BROKEN);
             }
         } while (Seeing(TokenKind::LPAREN));
     } else {
@@ -2405,6 +2620,13 @@ void ParserImpl::ParseParameter(ScopeKind scopeKind, FuncParam& fp)
         fp.colonPos = lastToken.Begin();
         fp.type = ParseType();
         fp.end = fp.type->end;
+        // Primary ctor params must be @~local.
+        if (fp.type->modal.HasLocal() &&
+            (scopeKind == ScopeKind::PRIMARY_CONSTRUCTOR_FUNC_PARAM ||
+                scopeKind == ScopeKind::PRIMARY_CONSTRUCTOR_BODY_FOR_CLASS ||
+                scopeKind == ScopeKind::PRIMARY_CONSTRUCTOR_BODY_FOR_STRUCT)) {
+            DiagUnexpectedModal(MakeRange(fp.type->modal.LocalBegin(), fp.type->modal.LocalEnd()));
+        }
         ParseAssignInParam(fp);
     }
     fp.begin = fp.isMemberParam ? memberStartPos : fp.begin;
@@ -2430,14 +2652,38 @@ OwnedPtr<FuncParamList> ParserImpl::ParseParameterList(ScopeKind scopeKind)
     }
     OwnedPtr<FuncParamList> ret = MakeOwned<FuncParamList>();
     ChainScope cs(*this, ret.get());
+    ret->begin = lastToken.Begin();
+    ret->leftParenPos = lastToken.Begin();
+    if (scopeKind != ScopeKind::PROP_MEMBER_GETTER_BODY && scopeKind != ScopeKind::PROP_MEMBER_SETTER_BODY &&
+        Seeing(TokenKind::THIS)) {
+        ret->thisParam = ParseThisParam();
+        if (Skip(TokenKind::COMMA)) {
+            ret->thisParam->commaPos = lastToken.Begin();
+        } else if (!Seeing(TokenKind::RPAREN)) {
+            DiagExpectedRightDelimiter("(", ret->leftParenPos);
+            ret->end = lastToken.End();
+            ret->EnableAttr(Attribute::IS_BROKEN);
+            return ret;
+        }
+    }
     // Parameter with value, i.e. optional parameter must list behind all non-optional parameters.
     Ptr<FuncParam> namedParameter{nullptr};
     Ptr<FuncParam> memberParam{nullptr};
-    ret->begin = lookahead.Begin();
-    ret->leftParenPos = lookahead.Begin();
     ParseZeroOrMoreSepTrailing([&ret](const Position& pos) { ret->params.back()->commaPos = pos; },
         [&ret, this, scopeKind, &namedParameter, &memberParam]() {
             ret->params.push_back(ParseParamInParamList(scopeKind, namedParameter, memberParam));
+            if (!ret->params.back()->TestAttr(Attribute::IS_BROKEN)) {
+                return;
+            }
+            // A broken parameter (e.g. the name of 'func f(x: Int64, Int64)' is missing) may leave
+            // tokens unconsumed before the next ',' or ')'. Consume them until the separator or the
+            // end of the parameter list, otherwise a well-formed ')' would be misreported as an
+            // unclosed delimiter.
+            while (!Seeing(TokenKind::COMMA) && !Seeing(TokenKind::RPAREN) && !Seeing(TokenKind::LCURL) &&
+                !Seeing(TokenKind::END)) {
+                SkipPairedBrackets();
+                Next();
+            }
         },
         TokenKind::RPAREN);
     if (!Skip(TokenKind::RPAREN)) {
@@ -2460,8 +2706,8 @@ OwnedPtr<FuncParamList> ParserImpl::ParseParameterList(ScopeKind scopeKind)
     return ret;
 }
 
-OwnedPtr<FuncParam> ParserImpl::ParseParamInParamList(
-    const ScopeKind& scopeKind, Ptr<AST::FuncParam>& meetNamedParameter, Ptr<AST::FuncParam>& meetMemberParams)
+OwnedPtr<FuncParam> ParserImpl::ParseParamInParamList(const ScopeKind& scopeKind,
+    Ptr<AST::FuncParam>& meetNamedParameter, Ptr<AST::FuncParam>& meetMemberParams)
 {
     // For the situation: func f(a: Int64, @M(), @M(), ...)
     // or func f(a: Int64, @!M() b: Int32, ...)
@@ -2539,15 +2785,5 @@ void ParserImpl::CheckModifierInParamList(
                 fp.EnableAttr(it);
             }
         }
-    }
-}
-template <typename T> void ParserImpl::CheckIntrinsicFunc(T& fd)
-{
-    auto iter = std::find_if(
-        intrinsics.begin(), intrinsics.end(), [&fd](auto fd1) { return fd.identifier == fd1->identifier; });
-    if (iter != intrinsics.end()) {
-        DiagDuplicatedIntrinsicFunc(fd, **iter);
-    } else {
-        intrinsics.emplace(&fd);
     }
 }

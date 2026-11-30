@@ -249,8 +249,8 @@ llvm::Value* IRBuilder2::GetArrayElementAddr(
     return CreateGEP(arrayType, arrPtr, {zero, arrHeadIndex, index}, "arr.idx.get.gep");
 }
 
-void IRBuilder2::CallArrayIntrinsicSet(
-    const CHIR::RawArrayType& arrTy, llvm::Value* array, llvm::Value* index, CGValue& cgVal, bool isChecked)
+void IRBuilder2::CallArrayIntrinsicSet(const CHIR::RawArrayType& arrTy, llvm::Value* array, llvm::Value* index,
+    CGValue& cgVal, bool isChecked, ModalWriteKind writeKind)
 {
     auto elemCGType = CGType::GetOrCreate(cgMod, arrTy.GetElementType());
     auto elemType = elemCGType->GetLLVMType();
@@ -263,18 +263,22 @@ void IRBuilder2::CallArrayIntrinsicSet(
         GetCGContext().SetBasePtr(fieldAddr, array);
         auto fieldAddrCGType =
             CGType::GetOrCreate(cgMod, CGType::GetRefTypeOf(GetCGContext().GetCHIRBuilder(), *arrTy.GetElementType()));
-        CreateStore(cgVal, CGValue(fieldAddr, fieldAddrCGType));
+        CreateStore(cgVal, CGValue(fieldAddr, fieldAddrCGType), nullptr, writeKind);
         return;
     }
 
     auto value = cgVal.GetRawValue();
     auto elePtr = GetArrayElementAddr(arrTy, array, index, isChecked);
+    // A local-region array's element slots are region->heap edges whenever the stored
+    // struct value carries a demode field (its payload legitimately holds heap refs), so
+    // the aggregate writes must stay modal-aware: MAYBE_LOCAL registers heap slots and
+    // no-ops on local ones.
     if (elemType->isStructTy()) {
         if (IsTypeContainsRef(elemType)) {
             auto structType = llvm::cast<llvm::StructType>(elemType);
             auto layOut = GetLLVMModule()->getDataLayout().getStructLayout(structType);
             auto size = getInt64(layOut->getSizeInBytes());
-            CallGCWriteAgg(structType, {array, elePtr, value, size});
+            CallGCWriteAgg(structType, {array, elePtr, value, size}, writeKind);
         } else {
             auto layOut =
                 GetCGModule().GetLLVMModule()->getDataLayout().getStructLayout(llvm::cast<llvm::StructType>(elemType));
@@ -285,9 +289,10 @@ void IRBuilder2::CallArrayIntrinsicSet(
         }
     } else if (elemType->isArrayTy()) {
         auto size = getInt64(GetLLVMModule()->getDataLayout().getTypeAllocSize(elemType));
-        CallGCWriteAgg(elemCGType->GetLayoutType(), {array, elePtr, value, size});
+        CallGCWriteAgg(elemCGType->GetLayoutType(), {array, elePtr, value, size}, writeKind);
     } else if (elemType == CGType::GetRefType(GetLLVMContext())) {
-        CallGCWrite({value, array, elePtr});
+        CallGCWrite({value, array, elePtr},
+                    arrTy.IsLocalRegion() ? ModalWriteKind::MAYBE_LOCAL : ModalWriteKind::NONE);
     } else {
         CreateStore(value, elePtr);
     }
@@ -691,19 +696,20 @@ llvm::Value* IRBuilder2::GenerateOverflowCheckedFunc(
 }
 
 namespace {
-llvm::Function* GetGCIntrinsicAlloc(const CGModule& cgMod)
+llvm::Function* GetGCIntrinsicAlloc(const CGModule& cgMod, bool isLocal)
 {
     auto module = cgMod.GetLLVMModule();
-    auto function = llvm::Intrinsic::getDeclaration(module, llvm::Intrinsic::cj_malloc_object);
+    auto function = llvm::Intrinsic::getDeclaration(module, static_cast<llvm::Intrinsic::ID>(
+        isLocal ? llvm::Intrinsic::cj_malloc_local_object : llvm::Intrinsic::cj_malloc_object));
     function->addAttributeAtIndex(static_cast<llvm::Intrinsic::ID>(llvm::AttributeList::ReturnIndex),
         llvm::Attribute::get(function->getContext(), llvm::Attribute::NoAlias));
     return function;
 }
 } // namespace
 
-llvm::Value* IRBuilder2::CallClassIntrinsicAlloc(const CHIR::Type& type)
+llvm::Value* IRBuilder2::CallClassIntrinsicAlloc(const CHIR::Type& type, bool isLocal)
 {
-    auto value = CallClassIntrinsicAlloc({CreateTypeInfo(type), GetLayoutSize_32(type)});
+    auto value = CallClassIntrinsicAlloc({CreateTypeInfo(type), GetLayoutSize_32(type)}, isLocal);
     auto& llvmCtx = getContext();
     if (type.IsClass()) {
         CJC_ASSERT(!type.IsAutoEnvBase() && "Should not reach here, please check CHIR.");
@@ -727,10 +733,10 @@ llvm::Value* IRBuilder2::CallClassIntrinsicAlloc(const CHIR::Type& type)
 }
 
 // parameters = {TypeInfo* ti, i32 size}
-llvm::Instruction* IRBuilder2::CallClassIntrinsicAlloc(const std::vector<llvm::Value*>& parameters)
+llvm::Instruction* IRBuilder2::CallClassIntrinsicAlloc(const std::vector<llvm::Value*>& parameters, bool isLocal)
 {
     CJC_ASSERT(parameters.size() == 2U);
-    auto allocFunc = GetGCIntrinsicAlloc(cgMod);
+    auto allocFunc = GetGCIntrinsicAlloc(cgMod, isLocal);
     auto fixedParams = {CreateBitCast(parameters[0], getInt8PtrTy()), parameters[1]};
     auto callInst = CreateCallOrInvoke(allocFunc, fixedParams);
     callInst->addAttributeAtIndex(
@@ -825,7 +831,8 @@ inline void CreateExceptionAndThrow(
     auto exceptionClassDef = DynamicCast<CHIR::ClassDef*>(
         GetTypeDefFromImplicitUsedFuncParam(irBuilder.GetCGModule(), exceptionInitFuncName, 0));
     CJC_NULLPTR_CHECK(exceptionClassDef);
-    auto exceptionValue = irBuilder.CallClassIntrinsicAlloc(*exceptionClassDef->GetType());
+    auto exceptionValue = irBuilder.CallClassIntrinsicAlloc(*exceptionClassDef->GetType(),
+        exceptionClassDef->GetType()->IsLocalRegion());
     CreateImplicitUsedFuncCall(
         irBuilder, exceptionInitFuncName, {exceptionValue, irBuilder.CreateTypeInfo(*exceptionClassDef->GetType())});
     irBuilder.CallExceptionIntrinsicThrow(exceptionValue);
@@ -909,6 +916,21 @@ llvm::Value* IRBuilder2::CallSyncIntrinsics(
     if (IsAtomicIntrinsic(intrinsic.GetIntrinsicKind())) {
         return CallAtomicIntrinsics(intrinsic, parameters);
     }
+    // --cj-pct: std.sync blocking is covered by the import remap; std.core's
+    // sleep cannot be (its implicit import). This reroute has no current
+    // producer: the sleep wrapper never inlines into --cj-pct modules, so
+    // sleep calls take the stdx.unittest sleep dispatcher declaration swap
+    // instead. It stays as a defensive path — if a SLEEP intrinsic ever
+    // lands here, it must be rerouted, since a bracket could not stop the
+    // intrinsic from really sleeping; the virtual clock must.
+    if (GetCGContext().GetCompileOptions().enableCjPct &&
+        intrinsic.GetIntrinsicKind() == CHIR::IntrinsicKind::SLEEP) {
+        CJC_ASSERT(parameters.size() == 1 && "SLEEP intrinsic takes exactly one argument.");
+        auto* nanos = parameters[0]->GetRawValue();
+        CJC_ASSERT(nanos->getType() == llvm::Type::getInt64Ty(GetLLVMContext()) &&
+            "SLEEP intrinsic passes Int64 nanoseconds");
+        return EmitPCTDispatcherCall("8pctSleepHl", {nanos});
+    }
     return CallIntrinsic(intrinsic, parameters);
 }
 
@@ -964,7 +986,8 @@ llvm::Value* IRBuilder2::CallAtomicIntrinsics(const CHIR::IntrinsicBase& intrins
             CJC_ASSERT(intrinsic.GetIntrinsicKind() == CHIR::ATOMIC_LOAD ||
                 intrinsic.GetIntrinsicKind() == CHIR::ATOMIC_SWAP);
             CJC_ASSERT(cgType->IsCGEnum());
-            auto boxVal = CallIntrinsicAllocaGeneric({CreateTypeInfo(*rstType), getInt32(8U)});
+            auto boxVal = CallIntrinsicAllocaGeneric(
+                {CreateTypeInfo(*rstType), getInt32(8U)}, rstType->IsLocalRegion());
             auto payloadPtr = GetPayloadFromObject(boxVal);
             CallGCWrite({res, boxVal, payloadPtr});
             return boxVal;
@@ -972,6 +995,44 @@ llvm::Value* IRBuilder2::CallAtomicIntrinsics(const CHIR::IntrinsicBase& intrins
     }
 
     return res;
+}
+
+llvm::Value* IRBuilder2::EmitPCTDispatcherCall(
+    const std::string& nameAndSignature, llvm::ArrayRef<llvm::Value*> extraArgs)
+{
+    // --cj-pct: plain Cangjie calls (no runtime trampoline) so the whole chain
+    // stays in managed frames for stack growth and GC stack parsing; the
+    // dispatchers absorb when no scenario is running. Flag-compiled binaries
+    // must link stdx.unittest.concurrent.
+    if (!GetCGContext().GetCompileOptions().enableCjPct) {
+        return nullptr;
+    }
+    // Unit-returning Cangjie functions take a hidden sret slot as their first
+    // parameter, called with an entry-alloca'd Unit slot; any further
+    // dispatcher parameters are appended from the caller-provided values.
+    auto& llvmCtx = GetLLVMContext();
+    auto unitTy = CGType::GetUnitType(llvmCtx);
+    std::vector<llvm::Type*> paramTypes{llvm::PointerType::get(unitTy, 0)};
+    std::vector<llvm::Value*> args{CreateEntryAlloca(unitTy)};
+    for (auto* arg : extraArgs) {
+        paramTypes.push_back(arg->getType());
+        args.push_back(arg);
+    }
+    auto dispatchTy = llvm::FunctionType::get(llvm::Type::getVoidTy(llvmCtx), paramTypes, false);
+    auto symbol = GetPCTDispatcherSymbol(nameAndSignature);
+    auto callee = GetLLVMModule()->getOrInsertFunction(symbol, dispatchTy).getCallee();
+    auto call = CreateCallOrInvoke(dispatchTy, callee, args);
+    AddParamAttr(call, 0, llvm::Attribute::NoAlias);
+    AddSRetAttribute(call); // sret type derived from the Unit sret slot itself
+    return call;
+}
+
+void IRBuilder2::EmitPCTMarkInstrumented()
+{
+    // --cj-pct: mark the binary instrumented after the package init function
+    // has run and before user main, so stdx.unittest.concurrent can reject
+    // uninstrumented binaries with a clear error. See EmitPCTDispatcherCall.
+    EmitPCTDispatcherCall("19pctMarkInstrumentedHv");
 }
 
 llvm::Value* IRBuilder2::CallAtomicPrimitiveIntrinsics(
@@ -1241,22 +1302,24 @@ llvm::Instruction* IRBuilder2::CallIntrinsicIsTypeEqualTo(const std::vector<llvm
 }
 
 // parameters = {TypeInfo* ti, i32 size}
-llvm::Instruction* IRBuilder2::CallIntrinsicAllocaGeneric(const std::vector<llvm::Value*>& parameters)
+llvm::Instruction* IRBuilder2::CallIntrinsicAllocaGeneric(const std::vector<llvm::Value*>& parameters, bool isLocal)
 {
     auto curLoc = getCurrentDebugLocation();
     SetCurrentDebugLocation(llvm::DebugLoc());
     CJC_ASSERT(parameters.size() == 2U);
-    llvm::Function* func = llvm::Intrinsic::getDeclaration(cgMod.GetLLVMModule(), llvm::Intrinsic::cj_alloca_generic);
+    llvm::Function* func = llvm::Intrinsic::getDeclaration(cgMod.GetLLVMModule(),
+        isLocal ? llvm::Intrinsic::cj_alloca_local_generic : llvm::Intrinsic::cj_alloca_generic);
     auto fixedParams = {CreateBitCast(parameters[0], getInt8PtrTy()), parameters[1]};
     auto inst = CreateCallOrInvoke(func, fixedParams);
     SetCurrentDebugLocation(curLoc);
     return inst;
 }
 
-llvm::Instruction* IRBuilder2::CallIntrinsicGCWriteGeneric(const std::vector<llvm::Value*>& parameters)
+llvm::Instruction* IRBuilder2::CallIntrinsicGCWriteGeneric(const std::vector<llvm::Value*>& parameters, bool isLocal)
 {
     CJC_ASSERT(parameters.size() == 4U);
-    llvm::Function* func = llvm::Intrinsic::getDeclaration(cgMod.GetLLVMModule(), llvm::Intrinsic::cj_gcwrite_generic);
+    llvm::Function* func = llvm::Intrinsic::getDeclaration(cgMod.GetLLVMModule(),
+        isLocal ? llvm::Intrinsic::cj_maybe_local_write_generic : llvm::Intrinsic::cj_gcwrite_generic);
     auto fixedParams = {parameters[0], CreateBitCast(parameters[1], getInt8PtrTy(1U)), parameters[2], parameters[3]};
     return CreateCall(func, fixedParams);
 }
@@ -1305,10 +1368,11 @@ llvm::Instruction* IRBuilder2::CallIntrinsicGetVTableFunc(
 }
 
 // parameters = {i8 addrspace(1)* dst, i8 addrspace(1)* src, TypeInfo* ti}
-llvm::Instruction* IRBuilder2::CallIntrinsicAssignGeneric(const std::vector<llvm::Value*>& parameters)
+llvm::Instruction* IRBuilder2::CallIntrinsicAssignGeneric(const std::vector<llvm::Value*>& parameters, bool isLocal)
 {
     CJC_ASSERT(parameters.size() == 3U);
-    llvm::Function* func = llvm::Intrinsic::getDeclaration(cgMod.GetLLVMModule(), llvm::Intrinsic::cj_assign_generic);
+    auto intrinsic = isLocal ? llvm::Intrinsic::cj_assign_local_generic : llvm::Intrinsic::cj_assign_generic;
+    llvm::Function* func = llvm::Intrinsic::getDeclaration(cgMod.GetLLVMModule(), intrinsic);
     auto fixedParams = {parameters[0], parameters[1], CreateBitCast(parameters[2], getInt8PtrTy())};
     return CreateCall(func, fixedParams);
 }
@@ -1356,7 +1420,7 @@ llvm::Value* IRBuilder2::CreateTypeInfoArray(const std::vector<CHIR::Type*>& typ
 llvm::Value* IRBuilder2::CreateTypeInfo(const CHIR::Type& gt,
     const std::unordered_map<const CHIR::Type*, std::function<llvm::Value*(IRBuilder2&)>>& map, bool canChangeBB)
 {
-    auto baseType = DeRef(const_cast<CHIR::Type&>(gt));
+    auto baseType = DeRef(const_cast<CHIR::Type&>(gt))->GetDataType(GetCGContext().GetCHIRBuilder());
     if (baseType->IsThis()) {
         CJC_ASSERT(cgFunction && "Should not reach here.");
         auto cgFuncType = cgFunction->GetCGFunctionType();
@@ -1369,7 +1433,10 @@ llvm::Value* IRBuilder2::CreateTypeInfo(const CHIR::Type& gt,
             auto f = cgFunction->GetRawFunction();
             auto thisArg = f->getArg(f->hasStructRetAttr() ? 1U : 0U);
             CJC_ASSERT(thisArg->getType()->isPointerTy() && thisArg->getType()->getPointerAddressSpace() == 1U);
-            return GetTypeInfoFromObject(thisArg);
+            // Always keep the state-word mask here: this TI comes from a `this` whose
+            // static type may be a vtable wrapper's modal-erased declared type, so the
+            // modal cannot prove the object is not in the local region.
+            return GetTypeInfoFromObject(thisArg, true);
         }
     }
 
@@ -1496,7 +1563,8 @@ llvm::Value* GetRealUUIDForAutoEnvClass(IRBuilder2& irBuilder, llvm::Value* obj)
 
     irBuilder.SetInsertPoint(judgeBB);
     auto newObj0 = irBuilder.CreateLoad(i81PtrTy, newObjPtr);
-    auto cgTi = CGValue(irBuilder.CreateBitCast(irBuilder.GetTypeInfoFromObject(newObj0), i80PtrTy), CGType::GetOrCreate(irBuilder.GetCGModule(), CGType::GetRefTypeOfCHIRInt8(irBuilder.GetCGContext().GetCHIRBuilder())));
+    auto cgTi = CGValue(irBuilder.CreateBitCast(irBuilder.GetTypeInfoFromObject(newObj0, true), i80PtrTy),
+        CGType::GetOrCreate(irBuilder.GetCGModule(), CGType::GetRefTypeOfCHIRInt8(irBuilder.GetCGContext().GetCHIRBuilder())));
     auto isWrapperClass = irBuilder.CallIntrinsicFunction(llvm::Type::getInt1Ty(irBuilder.GetLLVMContext()), "CJ_MCC_IsWrapperClassForAutoEnv", {&cgTi}, {});
     irBuilder.CreateCondBr(isWrapperClass, wrapperClassBB, endBB);
 
@@ -1510,7 +1578,7 @@ llvm::Value* GetRealUUIDForAutoEnvClass(IRBuilder2& irBuilder, llvm::Value* obj)
 
     irBuilder.SetInsertPoint(endBB);
     auto newObj2 = irBuilder.CreateLoad(i81PtrTy, newObjPtr);
-    auto ti = irBuilder.GetTypeInfoFromObject(newObj2);
+    auto ti = irBuilder.GetTypeInfoFromObject(newObj2, true);
     auto uuid = irBuilder.GetUUIDFromTypeInfo(ti);
     return uuid;
 }

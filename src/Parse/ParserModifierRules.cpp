@@ -16,6 +16,7 @@
  */
 #include "ParserImpl.h"
 
+#include "cangjie/AST/Node.h"
 #include "cangjie/Parse/ParseModifiersRules.h"
 
 #define ARRAY_SIZE(arr) (sizeof(arr) / sizeof(arr[0]))
@@ -39,6 +40,18 @@ const TokenKind ACCESS_PUBLIC[] = {TokenKind::PRIVATE, TokenKind::INTERNAL, Toke
 const TokenKind ACCESS_PRIVATE[] = {TokenKind::PUBLIC, TokenKind::INTERNAL, TokenKind::PROTECTED};
 const TokenKind ACCESS_INTERNAL[] = {TokenKind::PUBLIC, TokenKind::PRIVATE, TokenKind::PROTECTED};
 const TokenKind ACCESS_PROTECTED[] = {TokenKind::PUBLIC, TokenKind::PRIVATE, TokenKind::INTERNAL};
+// Enum-specific access-modifier conflict tables: mirror class/interface by also
+// listing FOREIGN among the access modifiers, so the FOREIGN x access-modifier
+// conflict is checked symmetrically (`public foreign enum` and
+// `foreign public enum` are both rejected alike). The COMMON/SPECIFIC tables
+// differ from ACCESS_* and never appear as enum access modifiers.
+const TokenKind ENUM_PUBLIC[4] = {TokenKind::PRIVATE, TokenKind::INTERNAL, TokenKind::PROTECTED, TokenKind::FOREIGN};
+const TokenKind ENUM_PRIVATE[6] = {TokenKind::PUBLIC, TokenKind::INTERNAL, TokenKind::PROTECTED, TokenKind::COMMON,
+    TokenKind::SPECIFIC, TokenKind::FOREIGN};
+const TokenKind ENUM_INTERNAL[4] = {TokenKind::PUBLIC, TokenKind::PRIVATE, TokenKind::PROTECTED, TokenKind::FOREIGN};
+const TokenKind ENUM_PROTECTED[4] = {TokenKind::PUBLIC, TokenKind::PRIVATE, TokenKind::INTERNAL, TokenKind::FOREIGN};
+const TokenKind ENUM_FOREIGN_CONFLICTS[6] = {TokenKind::PUBLIC, TokenKind::PRIVATE, TokenKind::INTERNAL,
+    TokenKind::PROTECTED, TokenKind::COMMON, TokenKind::SPECIFIC};
 const TokenKind COMMON_SPECIFIC[] = {TokenKind::SPECIFIC};
 const TokenKind SPECIFIC_COMMON[] = {TokenKind::COMMON};
 const TokenKind OVERRIDE_STATIC_REDEF[] = {TokenKind::STATIC, TokenKind::REDEF};
@@ -68,24 +81,25 @@ const ConflictRule TOPLEVEL_COMMON_MODIFIERS[] = {
 };
 
 const ConflictRule TOPLEVEL_ENUM_MODIFIERS[] = {
-    CR_ARR(TokenKind::PUBLIC, ACCESS_PUBLIC),
-    CR(TokenKind::PRIVATE, TokenKind::PUBLIC, TokenKind::INTERNAL, TokenKind::PROTECTED, TokenKind::COMMON,
-        TokenKind::SPECIFIC),
-    CR_ARR(TokenKind::INTERNAL, ACCESS_INTERNAL),
-    CR_ARR(TokenKind::PROTECTED, ACCESS_PROTECTED),
+    CR_ARR(TokenKind::PUBLIC, ENUM_PUBLIC),
+    CR_ARR(TokenKind::PRIVATE, ENUM_PRIVATE),
+    CR_ARR(TokenKind::INTERNAL, ENUM_INTERNAL),
+    CR_ARR(TokenKind::PROTECTED, ENUM_PROTECTED),
     CR(TokenKind::COMMON, TokenKind::PRIVATE, TokenKind::SPECIFIC),
     CR(TokenKind::SPECIFIC, TokenKind::PRIVATE, TokenKind::COMMON),
+    CR_ARR(TokenKind::FOREIGN, ENUM_FOREIGN_CONFLICTS),
 };
 
 const ConflictRule CLASS_BODY_VARIABLE_MODIFIERS[] = {
     CR_EMPTY(TokenKind::CONST),
-    CR_EMPTY(TokenKind::STATIC),
+    CR(TokenKind::STATIC, TokenKind::DEMODE),
     CR_ARR(TokenKind::PUBLIC, ACCESS_PUBLIC),
     CR_ARR(TokenKind::PRIVATE, ACCESS_PRIVATE),
     CR_ARR(TokenKind::INTERNAL, ACCESS_INTERNAL),
     CR_ARR(TokenKind::PROTECTED, ACCESS_PROTECTED),
     CR_ARR(TokenKind::COMMON, COMMON_SPECIFIC),
     CR_ARR(TokenKind::SPECIFIC, SPECIFIC_COMMON),
+    CR(TokenKind::DEMODE, TokenKind::STATIC),
 };
 
 const ConflictRule TOPLEVEL_STRUCT_MODIFIERS[] = {
@@ -146,10 +160,11 @@ const ConflictRule TOPLEVEL_FUNCDECL_MODIFIERS[] = {
     CR(TokenKind::INTERNAL, TokenKind::PUBLIC, TokenKind::PRIVATE, TokenKind::PROTECTED, TokenKind::FOREIGN),
     CR(TokenKind::PROTECTED, TokenKind::PUBLIC, TokenKind::PRIVATE, TokenKind::INTERNAL, TokenKind::FOREIGN),
     CR(TokenKind::FOREIGN, TokenKind::CONST, TokenKind::PUBLIC, TokenKind::PRIVATE, TokenKind::INTERNAL,
-        TokenKind::PROTECTED, TokenKind::UNSAFE, TokenKind::COMMON),
+        TokenKind::PROTECTED, TokenKind::UNSAFE, TokenKind::COMMON, TokenKind::EXCLAVE),
     CR(TokenKind::UNSAFE, TokenKind::FOREIGN),
     CR(TokenKind::COMMON, TokenKind::PRIVATE, TokenKind::FOREIGN, TokenKind::SPECIFIC),
     CR(TokenKind::SPECIFIC, TokenKind::PRIVATE, TokenKind::COMMON),
+    CR(TokenKind::EXCLAVE, TokenKind::FOREIGN, TokenKind::ABSTRACT),
 };
 
 const ConflictRule TOPLEVEL_MACRODECL_MODIFIERS[] = {
@@ -172,12 +187,13 @@ const ConflictRule CLASS_BODY_FUNCDECL_MODIFIERS[] = {
     CR_ARR(TokenKind::PROTECTED, ACCESS_PROTECTED),
     CR_ARR(TokenKind::OVERRIDE, OVERRIDE_STATIC_REDEF),
     CR_ARR(TokenKind::REDEF, REDEF_OVERRIDE_OPEN_OPERATOR),
-    CR_EMPTY(TokenKind::ABSTRACT),
+    CR(TokenKind::ABSTRACT, TokenKind::EXCLAVE),
     CR(TokenKind::OPEN, TokenKind::CONST, TokenKind::STATIC, TokenKind::PRIVATE, TokenKind::INTERNAL, TokenKind::REDEF),
     CR_EMPTY(TokenKind::UNSAFE),
     CR_ARR(TokenKind::OPERATOR, OVERRIDE_STATIC_REDEF),
     CR_ARR(TokenKind::COMMON, COMMON_SPECIFIC),
     CR_ARR(TokenKind::SPECIFIC, SPECIFIC_COMMON),
+    CR(TokenKind::EXCLAVE, TokenKind::ABSTRACT, TokenKind::FOREIGN),
 };
 
 const ConflictRule INTERFACE_BODY_FUNCDECL_MODIFIERS[] = {
@@ -192,6 +208,7 @@ const ConflictRule INTERFACE_BODY_FUNCDECL_MODIFIERS[] = {
     CR_ARR(TokenKind::OPERATOR, OPERATOR_STATIC),
     CR_ARR(TokenKind::COMMON, COMMON_SPECIFIC),
     CR_ARR(TokenKind::SPECIFIC, SPECIFIC_COMMON),
+    CR(TokenKind::EXCLAVE, TokenKind::ABSTRACT),
 };
 
 const ConflictRule STRUCT_BODY_FUNCDECL_MODIFIERS[] = {
@@ -208,6 +225,7 @@ const ConflictRule STRUCT_BODY_FUNCDECL_MODIFIERS[] = {
     CR_ARR(TokenKind::OPERATOR, OPERATOR_STATIC),
     CR_ARR(TokenKind::COMMON, COMMON_SPECIFIC),
     CR_ARR(TokenKind::SPECIFIC, SPECIFIC_COMMON),
+    CR_EMPTY(TokenKind::EXCLAVE),
 };
 
 const ConflictRule ENUM_BODY_FUNCDECL_MODIFIERS[] = {
@@ -223,22 +241,25 @@ const ConflictRule ENUM_BODY_FUNCDECL_MODIFIERS[] = {
     CR(TokenKind::OPERATOR, TokenKind::STATIC),
     CR_ARR(TokenKind::COMMON, COMMON_SPECIFIC),
     CR_ARR(TokenKind::SPECIFIC, SPECIFIC_COMMON),
+    CR_EMPTY(TokenKind::EXCLAVE),
 };
 
 const ConflictRule FUNC_BODY_FUNCDECL_MODIFIERS[] = {
     CR_EMPTY(TokenKind::CONST),
     CR_EMPTY(TokenKind::UNSAFE),
+    CR_EMPTY(TokenKind::EXCLAVE),
 };
 
 const ConflictRule STRUCT_BODY_VARIABLE_MODIFIERS[] = {
     CR_EMPTY(TokenKind::CONST),
-    CR_EMPTY(TokenKind::STATIC),
+    CR(TokenKind::STATIC, TokenKind::DEMODE),
     CR_ARR(TokenKind::PUBLIC, ACCESS_PUBLIC),
     CR_ARR(TokenKind::PRIVATE, ACCESS_PRIVATE),
     CR_ARR(TokenKind::INTERNAL, ACCESS_INTERNAL),
     CR_ARR(TokenKind::PROTECTED, ACCESS_PROTECTED),
     CR_ARR(TokenKind::COMMON, COMMON_SPECIFIC),
     CR_ARR(TokenKind::SPECIFIC, SPECIFIC_COMMON),
+    CR(TokenKind::DEMODE, TokenKind::STATIC),
 };
 
 const ConflictRule EXTEND_BODY_FUNCDECL_MODIFIERS[] = {
@@ -253,6 +274,7 @@ const ConflictRule EXTEND_BODY_FUNCDECL_MODIFIERS[] = {
     CR_ARR(TokenKind::OPERATOR, OPERATOR_STATIC),
     CR_ARR(TokenKind::COMMON, COMMON_SPECIFIC),
     CR_ARR(TokenKind::SPECIFIC, SPECIFIC_COMMON),
+    CR_EMPTY(TokenKind::EXCLAVE),
 };
 
 const ConflictRule CLASS_BODY_PROP_MODIFIERS[] = {
@@ -325,6 +347,7 @@ const TokenKind AGG_PROTECTED[] = {TokenKind::STATIC, TokenKind::PUBLIC, TokenKi
 
 const ConflictRule AGGREGATE_BODY_INSTANCE_INIT_MODIFIERS[] = {
     CR_EMPTY(TokenKind::CONST),
+    CR_EMPTY(TokenKind::EXCLAVE),
     CR_ARR(TokenKind::PUBLIC, AGG_PUBLIC),
     CR_ARR(TokenKind::PRIVATE, AGG_PRIVATE),
     CR_ARR(TokenKind::INTERNAL, AGG_INTERNAL),
@@ -333,6 +356,7 @@ const ConflictRule AGGREGATE_BODY_INSTANCE_INIT_MODIFIERS[] = {
 
 const ConflictRule AGGREGATE_BODY_INIT_MODIFIERS[] = {
     CR_EMPTY(TokenKind::CONST),
+    CR_EMPTY(TokenKind::EXCLAVE),
     CR(TokenKind::STATIC, TokenKind::PUBLIC, TokenKind::PRIVATE, TokenKind::INTERNAL, TokenKind::PROTECTED),
     CR_ARR(TokenKind::PUBLIC, AGG_PUBLIC),
     CR_ARR(TokenKind::PRIVATE, AGG_PRIVATE),
@@ -532,7 +556,7 @@ std::optional<AST::Attribute> GetAttributeByModifier(TokenKind tokenKind)
     if (tokenKind == TokenKind::SPECIFIC) {
         return AST::Attribute::SPECIFIC;
     }
-    if (tokenKind == TokenKind::INOUT) {
+    if (tokenKind == TokenKind::DEMODE || tokenKind == TokenKind::INOUT) {
         return std::nullopt;
     }
 

@@ -25,17 +25,28 @@ using namespace AST;
 
 namespace {
 
-// a: VArray<T, $X> -> inout(a) of type T
-OwnedPtr<FuncArg> CreateInoutVArrayArg(OwnedPtr<Expr> expr, TypeManager& typeManager)
+// Create an inout argument. For VArray<T, $X>, use T as the pointer element type.
+OwnedPtr<FuncArg> CreateInoutArg(OwnedPtr<Expr> expr, TypeManager& typeManager)
 {
-    CJC_ASSERT(expr->TyKind() == TypeKind::TYPE_VARRAY);
-
     auto arg = CreateFuncArg(std::move(expr));
-    auto* varrayTy = StaticCast<VArrayTy>(arg->GetTy());
-    CJC_ASSERT_WITH_MSG(!varrayTy->typeArgs.empty(), "VArray must be generic");
     arg->withInout = true;
-    arg->SetTy(typeManager.GetPointerTy(varrayTy->typeArgs[0]));
+    auto ty = arg->DataTy();
+    if (ty->kind == TypeKind::TYPE_VARRAY) {
+        auto* varrayTy = StaticCast<VArrayTy>(ty);
+        CJC_ASSERT_WITH_MSG(!varrayTy->typeArgs.empty(), "VArray must be generic");
+        ty = varrayTy->TyArg(0);
+    }
+    arg->SetTy({typeManager.GetPointerTy(ty)});
     return arg;
+}
+
+OwnedPtr<Expr> CreateHandlePendingException(InteropLibBridge& ilib, Ptr<Expr> jniEnvPtr)
+{
+    auto condition = ilib.CreateJNICheckExceptionCall(jniEnvPtr);
+    auto thenBody = CreateBlock(Nodes(ilib.CreateJNIHandlePendingExceptionCall(jniEnvPtr)),
+        {TypeManager::GetPrimitiveTy(TypeKind::TYPE_UNIT)});
+    return CreateIfExpr(std::move(condition), std::move(thenBody), nullptr,
+        {TypeManager::GetPrimitiveTy(TypeKind::TYPE_UNIT)});
 }
 } // namespace
 
@@ -45,6 +56,177 @@ ASTFactory::ASTFactory(
     : typeManager(typeManager), ilib(ilib), jni(jni),
     jclassCache(jclassCache), jmethodIdCache(jmethodIdCache), jfieldIdCache(jfieldIdCache)
 {
+}
+
+OwnedPtr<Block> ASTFactory::CreatePrimitiveArrayGetCall(const Ty& elementTy, Ptr<Expr> jniEnvPtr,
+    OwnedPtr<Expr> javaArray, OwnedPtr<Expr> index) const
+{
+    CJC_ASSERT(elementTy.IsPrimitive());
+    CJC_ASSERT(elementTy.kind != TypeKind::TYPE_UNIT);
+    auto curFile = jniEnvPtr->curFile;
+    CJC_NULLPTR_CHECK(curFile);
+    auto& elementType = *TypeManager::GetPrimitiveTy(elementTy.kind);
+    auto isBoolean = elementTy.kind == TypeKind::TYPE_BOOLEAN;
+    Ty* bufferTy = &elementType;
+    if (isBoolean) {
+        bufferTy = TypeManager::GetPrimitiveTy(TypeKind::TYPE_UINT8).get();
+    }
+
+    auto block = CreateBlock({}, {&elementType});
+
+    auto& result = StaticCast<VarDecl&>(
+        *block->body.emplace_back(CreateTmpVarDecl(nullptr, nullptr)));
+    result.isVar = true;
+    result.curFile = curFile;
+    result.initializer = CreateLitConstExpr(LitConstKind::INTEGER, "0", {bufferTy});
+    result.SetTy({bufferTy});
+
+    auto buffer = CreateInoutArg(WithinFile(CreateRefExpr(result), curFile), typeManager);
+    auto& intTy = *TypeManager::GetPrimitiveTy(TypeKind::TYPE_INT32);
+
+    block->body.emplace_back(jni.CreateGetArrayRegionCall(elementTy, jniEnvPtr, std::move(javaArray),
+        std::move(index), CreateLitConstExpr(LitConstKind::INTEGER, "1", {&intTy}), std::move(buffer)));
+    CJC_ASSERT(block->body.back() != nullptr);
+
+    block->body.emplace_back(CreateHandlePendingException(ilib, jniEnvPtr));
+    CJC_ASSERT(block->body.back() != nullptr);
+
+    if (isBoolean) {
+        auto resultExpr = CreateBinaryExpr(WithinFile(CreateRefExpr(result), curFile),
+            CreateLitConstExpr(LitConstKind::INTEGER, "0", {bufferTy}), TokenKind::NOTEQ);
+        resultExpr->SetTy({&elementType});
+        block->body.emplace_back(std::move(resultExpr));
+    } else {
+        block->body.emplace_back(WithinFile(CreateRefExpr(result), curFile));
+    }
+    CJC_ASSERT(block->body.back() != nullptr);
+
+    return block;
+}
+
+OwnedPtr<Block> ASTFactory::CreatePrimitiveArraySetCall(const Ty& elementTy, Ptr<Expr> jniEnvPtr,
+    OwnedPtr<Expr> javaArray, OwnedPtr<Expr> index, OwnedPtr<Expr> value) const
+{
+    CJC_ASSERT(elementTy.IsPrimitive());
+    CJC_ASSERT(elementTy.kind != TypeKind::TYPE_UNIT);
+    auto curFile = jniEnvPtr->curFile;
+    CJC_NULLPTR_CHECK(curFile);
+
+    auto& elementType = *TypeManager::GetPrimitiveTy(elementTy.kind);
+    auto isBoolean = elementTy.kind == TypeKind::TYPE_BOOLEAN;
+    Ty* bufferTy = &elementType;
+    if (isBoolean) {
+        bufferTy = TypeManager::GetPrimitiveTy(TypeKind::TYPE_UINT8).get();
+    }
+
+    auto block = CreateBlock({}, {TypeManager::GetPrimitiveTy(TypeKind::TYPE_UNIT)});
+
+    // Convert Bool to jboolean when necessary.
+    OwnedPtr<Expr> bufferValue;
+    if (isBoolean) {
+        bufferValue = CreateIfExpr(std::move(value),
+            CreateBlock(Nodes(CreateLitConstExpr(LitConstKind::INTEGER, "1", {bufferTy})), {bufferTy}),
+            CreateBlock(Nodes(CreateLitConstExpr(LitConstKind::INTEGER, "0", {bufferTy})), {bufferTy}),
+            {bufferTy});
+    } else {
+        bufferValue = std::move(value);
+    }
+
+    // Store the array to preserve evaluation order.
+    auto& arrayVar = StaticCast<VarDecl&>(
+        *block->body.emplace_back(CreateTmpVarDecl(nullptr, nullptr)));
+    arrayVar.curFile = curFile;
+    arrayVar.initializer = std::move(javaArray);
+    arrayVar.SetTy(arrayVar.initializer->GetTy());
+
+    // Store the index to preserve evaluation order.
+    auto& indexVar = StaticCast<VarDecl&>(
+        *block->body.emplace_back(CreateTmpVarDecl(nullptr, nullptr)));
+    indexVar.curFile = curFile;
+    indexVar.initializer = std::move(index);
+    indexVar.SetTy(indexVar.initializer->GetTy());
+
+    // Store the value to write.
+    auto& valueVar = StaticCast<VarDecl&>(
+        *block->body.emplace_back(CreateTmpVarDecl(nullptr, nullptr)));
+    valueVar.isVar = true;
+    valueVar.curFile = curFile;
+    valueVar.initializer = std::move(bufferValue);
+    valueVar.SetTy({bufferTy});
+
+    auto arrayRef = WithinFile(CreateRefExpr(arrayVar), curFile);
+    auto indexRef = WithinFile(CreateRefExpr(indexVar), curFile);
+
+    auto buffer = CreateInoutArg(WithinFile(CreateRefExpr(valueVar), curFile), typeManager);
+    auto& intTy = *TypeManager::GetPrimitiveTy(TypeKind::TYPE_INT32);
+
+    block->body.emplace_back(jni.CreateSetArrayRegionCall(
+        elementTy, jniEnvPtr, std::move(arrayRef), std::move(indexRef),
+        CreateLitConstExpr(LitConstKind::INTEGER, "1", {&intTy}),
+        {std::move(buffer)}));
+    CJC_ASSERT(block->body.back() != nullptr);
+
+    block->body.emplace_back(CreateHandlePendingException(ilib, jniEnvPtr));
+    CJC_ASSERT(block->body.back() != nullptr);
+    return block;
+}
+
+OwnedPtr<Expr> ASTFactory::CreateObjectArrayGetCall(Ptr<Expr> jniEnvPtr, OwnedPtr<Expr> javaArray,
+    OwnedPtr<Expr> index) const
+{
+    auto curFile = jniEnvPtr->curFile;
+    CJC_NULLPTR_CHECK(curFile);
+    auto block = CreateBlock({});
+
+    auto getElementCall = jni.CreateGetObjectArrayElementCall(jniEnvPtr, std::move(javaArray), std::move(index));
+    CJC_ASSERT(getElementCall != nullptr);
+    auto resultTy = getElementCall->GetTy();
+    auto& result = StaticCast<VarDecl&>(*block->body.emplace_back(
+        CreateTmpVarDecl(nullptr, nullptr)));
+    result.isVar = false;
+    result.curFile = curFile;
+    result.initializer = std::move(getElementCall);
+    result.SetTy(resultTy);
+
+    block->body.emplace_back(CreateHandlePendingException(ilib, jniEnvPtr));
+    CJC_ASSERT(block->body.back() != nullptr);
+    block->body.emplace_back(WithinFile(CreateRefExpr(result), curFile));
+    CJC_ASSERT(block->body.back() != nullptr);
+    block->SetTy(resultTy);
+
+    auto paramLists = Nodes<FuncParamList>(CreateFuncParamList(Nodes<FuncParam>()));
+    auto retTypeNode = CreateType(resultTy);
+    auto lambdaFuncBody = CreateFuncBody(std::move(paramLists), std::move(retTypeNode),
+        std::move(block), resultTy);
+
+    auto lambda = CreateLambdaExpr(std::move(lambdaFuncBody));
+    lambda->curFile = curFile;
+    lambda->SetTy({typeManager.GetFunctionTy({}, {resultTy})});
+
+    auto call = CreateCallExpr(std::move(lambda), {}, nullptr, {resultTy});
+    call->curFile = curFile;
+    return call;
+}
+
+OwnedPtr<Block> ASTFactory::CreateObjectArraySetCall(Ptr<Expr> jniEnvPtr, OwnedPtr<Expr> javaArray,
+    OwnedPtr<Expr> index, OwnedPtr<Expr> value) const
+{
+    auto curFile = jniEnvPtr->curFile;
+    CJC_NULLPTR_CHECK(curFile);
+    auto& unitTy = *TypeManager::GetPrimitiveTy(TypeKind::TYPE_UNIT);
+    auto block = CreateBlock({}, {&unitTy});
+
+    auto javaEntity = ilib.WrapJavaEntity(std::move(value));
+    CJC_ASSERT(javaEntity != nullptr);
+    auto javaObject = ilib.CreateAsJniJobjectCall(std::move(javaEntity));
+    CJC_ASSERT(javaObject != nullptr);
+    block->body.emplace_back(jni.CreateSetObjectArrayElementCall(jniEnvPtr, std::move(javaArray),
+        std::move(index), std::move(javaObject)));
+    CJC_ASSERT(block->body.back() != nullptr);
+
+    block->body.emplace_back(CreateHandlePendingException(ilib, jniEnvPtr));
+    CJC_ASSERT(block->body.back() != nullptr);
+    return block;
 }
 
 OwnedPtr<Block> ASTFactory::CreateNewJavaObjectCall(AfterTypeCheckContext& ctx, Ptr<Expr> jniEnvPtr,
@@ -78,7 +260,7 @@ OwnedPtr<Block> ASTFactory::CreateNewJavaObjectCall(AfterTypeCheckContext& ctx, 
         callResVar.initializer = jni.interface.CreateNewObjectACall(jniEnvPtr,
             CreateFuncArg(ASTCloner::Clone(jclass.get())),
             CreateFuncArg(ASTCloner::Clone(jmethod.get())),
-            CreateInoutVArrayArg(WithinFile(CreateRefExpr(jniArgs), curFile), typeManager));
+            CreateInoutArg(WithinFile(CreateRefExpr(jniArgs), curFile), typeManager));
     }
     callResVar.SetTy(callResVar.initializer->GetTy());
 
@@ -167,7 +349,7 @@ OwnedPtr<Block> ASTFactory::CreateJavaMethodCall(AfterTypeCheckContext& ctx, Ptr
     CJC_ASSERT(method.IsMethod());
     CJC_ASSERT(method.IsStatic() || jobjectInstance); // instance cannot be null if method is non-static.
 
-    auto block = CreateBlock({}, &retTy);
+    auto block = CreateBlock({}, {&retTy});
     block->curFile = curFile;
 
     static auto convertJniValueToJavaCompatible = [this](OwnedPtr<Expr> jniValue,
@@ -207,7 +389,7 @@ OwnedPtr<Block> ASTFactory::CreateJavaMethodCall(AfterTypeCheckContext& ctx, Ptr
         callResVar.initializer = std::move(jniMethodCall);
     } else {
         auto createInoutVArrayArg = [this, &curFile](VarDecl& varrayArg) {
-            return CreateInoutVArrayArg(WithinFile(CreateRefExpr(varrayArg), curFile), typeManager);
+            return CreateInoutArg(WithinFile(CreateRefExpr(varrayArg), curFile), typeManager);
         };
         // 0. var jniArgs: VArray<jvalue, $x> = [args...]
         auto& jniArgs = StaticCast<VarDecl&>(**block->body.emplace(block->body.begin(),
@@ -226,7 +408,8 @@ OwnedPtr<Block> ASTFactory::CreateJavaMethodCall(AfterTypeCheckContext& ctx, Ptr
     }
     callResVar.SetTy(callResVar.initializer->GetTy());
     // 3. handlePendingException()
-    block->body.push_back(ilib.CreateJNIHandlePendingExceptionCall(jniEnvPtr));
+    block->body.push_back(CreateHandlePendingException(ilib, jniEnvPtr));
+
     // 4. return unwrapped jniCallRes
     block->body.push_back(convertJniValueToJavaCompatible(
         WithinFile(CreateRefExpr(callResVar), curFile),
@@ -273,7 +456,7 @@ OwnedPtr<AST::Block> ASTFactory::CreateJavaFieldGetCall(AfterTypeCheckContext& c
     auto curFile = jniEnvPtr->curFile;
     CJC_ASSERT(field.IsField());
     CJC_ASSERT(field.IsStatic() || jobjectInstance); // instance cannot be null if field is non-static.
-    auto block = CreateBlock({}, &ty);
+    auto block = CreateBlock({}, {&ty});
     block->curFile = curFile;
 
     static auto convertJniValueToJavaCompatible = [this](OwnedPtr<Expr> jniValue,
@@ -333,15 +516,17 @@ OwnedPtr<AST::Block> ASTFactory::CreateJavaFieldSetCall(AfterTypeCheckContext& c
     CJC_ASSERT(field.IsField());
     CJC_ASSERT(field.IsStatic() || jobjectInstance); // instance cannot be null if field is non-static.
     auto curFile = jniEnvPtr->curFile;
-    auto block = CreateBlock({}, TypeManager::GetPrimitiveTy(TypeKind::TYPE_UNIT));
+    auto block = CreateBlock({}, {TypeManager::GetPrimitiveTy(TypeKind::TYPE_UNIT)});
     block->curFile = curFile;
 
     auto jclass = jclassCache.CreateJClassAccess(ctx, field.GetClassSignature(), jniEnvPtr);
     auto jfield = jfieldIdCache.CreateJFieldIdAccess(ctx, field, ASTCloner::Clone(jclass.get()), jniEnvPtr);
 
     OwnedPtr<AST::Expr> jniValue;
-    if (ty.IsPrimitive()) {
+    if (ty.kind == TypeKind::TYPE_BOOLEAN) {
         jniValue = ilib.CreateJValueExpr(std::move(value));
+    } else if (ty.IsPrimitive()) {
+        jniValue = std::move(value);
     } else {
         jniValue = ilib.CreateJObjectExpr(std::move(value));
     }
@@ -372,7 +557,7 @@ OwnedPtr<VarDecl> ASTFactory::CreateTmpVArrayVarDecl(std::vector<OwnedPtr<Expr>>
     auto jvalueTy = ilib.GetJValueTy();
     CJC_NULLPTR_CHECK(jvalueTy);
     auto varrayTy = typeManager.GetVArrayTy(*jvalueTy, static_cast<int64_t>(args.size()));
-    auto argsArray = CreateArrayLit(std::move(args), varrayTy);
+    auto argsArray = CreateArrayLit(std::move(args), {varrayTy});
     auto argsVar = CreateTmpVarDecl(nullptr, std::move(argsArray));
     argsVar->isVar = true;
     argsVar->SetTy(argsVar->initializer->GetTy());

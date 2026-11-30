@@ -53,7 +53,7 @@ bool IsAnyTypeParamUsedInTypeArgs(
 {
     for (auto& typeParam : typeParams) {
         for (auto& typeArg : std::as_const(typeArgs)) {
-            if (typeArg->GetTy()->Contains(typeParam->GetTy())) {
+            if (typeArg->GetTy()->Contains(typeParam->DataTy())) {
                 return true;
             }
         }
@@ -73,13 +73,13 @@ TestManager::TestManager(
       mockCompatible(mockCompatibleIfNeeded || mockMode == MockMode::ON),
       exportForTest(compilationOptions.exportForTest)
 {
-    mockUtils = new MockUtils(importManager, typeManager, ctx->mangler);
+    mockUtils = new MockUtils(importManager, typeManager, diag, ctx->mangler);
 
     if (!mockCompatible) {
         return;
     }
 
-    mockSupportManager = MakeOwned<MockSupportManager>(typeManager, mockUtils);
+    mockSupportManager = MakeOwned<MockSupportManager>(typeManager, diag, mockUtils);
 
     if (mockCompatible && testEnabled) {
         mockManager = MakeOwned<MockManager>(importManager, typeManager, mockUtils);
@@ -193,7 +193,7 @@ void TestManager::CreateMockCalls(Package& pkg, const std::vector<Ptr<CallExpr>>
             continue;
         }
 
-        std::vector<Ptr<Ty>> valueParamTys;
+        std::vector<ModalTy> valueParamTys;
         valueParamTys.emplace_back(callExpr->args[0]->GetTy());
 
         if (MockManager::GetMockKind(*callExpr) == MockKind::SPY) {
@@ -396,7 +396,7 @@ Ptr<ClassDecl> TestManager::GenerateMockClassIfNeededAndGet(const CallExpr& call
     } else {
         auto packageName =
             declToMock->genericDecl ? declToMock->genericDecl->fullPackageName : declToMock->fullPackageName;
-        ReportDoesntSupportMocking(callExpr, Ty::ToString(typeArgument), packageName);
+        ReportDoesntSupportMocking(callExpr, Ty::ToString(typeArgument.Ty()), packageName);
         return nullptr;
     }
 }
@@ -533,7 +533,7 @@ void TestManager::ReplaceCallsToForeignFunctions(Package& pkg)
 
         auto target = refNode->ref.target;
         Ptr<FuncDecl> funcDecl = As<ASTKind::FUNC_DECL>(target);
-        if (!funcDecl || !funcDecl->TestAttr(Attribute::FOREIGN)) {
+        if (!funcDecl || !IsExternalForeign(*funcDecl)) {
             return VisitAction::SKIP_CHILDREN;
         }
 
@@ -569,7 +569,7 @@ void TestManager::ReplaceCallsWithAccessors(Package& pkg)
 
     bool isInConstructor = false;
     bool isInMockAnnotatedLambda = false;
-    Ptr<Ty> outerTy;
+    ModalTy outerTy;
 
     mockUtils->Walk(&pkg, [this, &isInConstructor, &isInMockAnnotatedLambda, &outerTy, &pkg](const Ptr<Node> node) {
         if (node->astKind == ASTKind::PRIMARY_CTOR_DECL) {
@@ -617,10 +617,10 @@ void TestManager::ReplaceCallsWithAccessors(Package& pkg)
         }
         if (auto inheritableDecl = DynamicCast<InheritableDecl>(node)) {
             CJC_ASSERT(outerTy == inheritableDecl->GetTy());
-            outerTy = nullptr;
+            outerTy = {};
         } else if (auto extendDecl = DynamicCast<ExtendDecl>(node)) {
             CJC_ASSERT(outerTy == extendDecl->extendedType->GetTy());
-            outerTy = nullptr;
+            outerTy = {};
         }
         return VisitAction::KEEP_DECISION;
     });
@@ -714,7 +714,7 @@ void TestManager::HandleDeclsToExportForTest(std::vector<Ptr<Package>> pkgs) con
             if (auto d = As<ASTKind::DECL>(node); d &&
                 !d->TestAttr(Attribute::PRIVATE) &&
                 (d->IsFuncOrProp() || Is<FuncParam>(d) || Is<ExtendDecl>(d)) &&
-                (isInExtend || d->TestAttr(Attribute::FOREIGN))
+                (isInExtend || IsExternalForeign(*d))
             ) {
                 d->mangledName = mangler.Mangle(*d);
             }
@@ -785,8 +785,8 @@ void TestManager::MarkDeclsForTestIfNeeded(const std::vector<Ptr<Package>>& pkgs
             continue;
         }
 
-        mockUtils->Walk(pkg, [](auto node) {
-            MockSupportManager::MarkNodeMockSupportedIfNeeded(*node);
+        mockUtils->Walk(pkg, [this](auto node) {
+            mockSupportManager->MarkNodeMockSupportedIfNeeded(*node);
             return VisitAction::WALK_CHILDREN;
         });
     }

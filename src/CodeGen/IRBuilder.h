@@ -13,7 +13,10 @@
 
 #include "Base/CHIRExprWrapper.h"
 #include "CGModule.h"
+#include "Utils/ModalWrite.h"
+#include "cangjie/Mangle/BaseMangler.h"
 #include "cangjie/Utils/CheckUtils.h"
+#include "cangjie/Utils/ConstantsUtils.h"
 
 namespace Cangjie {
 namespace CHIR {
@@ -27,6 +30,17 @@ class CGValue;
 class CGFunction;
 class CGType;
 using LLVMIRBuilder2 = llvm::IRBuilder<>;
+
+/**
+ * Compose the link-time symbol of a PCT dispatch entry point declared in
+ * stdx.unittest.concurrent. @param nameAndSignature is the ABI-contract
+ * suffix (<length><name> + parameter-type encoding) and must stay in sync
+ * with the entry point's declaration.
+ */
+inline std::string GetPCTDispatcherSymbol(const std::string& nameAndSignature)
+{
+    return "_CN" + MangleUtils::GetOptPkgName(PCT_CONCURRENT_PACKAGE_NAME) + nameAndSignature;
+}
 
 class IRBuilder2 : public LLVMIRBuilder2 {
 public:
@@ -103,7 +117,12 @@ public:
     llvm::Instruction* CreateStore(
         llvm::Value* val, llvm::Value* ptr, const Cangjie::CHIR::Type* type, bool isVolatile = false);
 
-    llvm::Instruction* CreateStore(const CGValue& cgVal, const CGValue& cgDestAddr, CHIR::Type* boxType = nullptr);
+    /// \p modalWrite selects the write barrier for a store into an instance member variable
+    /// whose owning object may live in a local region, so that the runtime can register a local
+    /// GC root when the store creates a `region -> heap` edge. It is computed at CodeGen time by
+    /// ClassifyModalWrite (see ModalWrite.h).
+    llvm::Instruction* CreateStore(const CGValue& cgVal, const CGValue& cgDestAddr, CHIR::Type* boxType = nullptr,
+        ModalWriteKind modalWrite = ModalWriteKind::NONE);
 
     CGValue CreateGEP(const CGValue& cgVal, const std::vector<uint64_t>& idxList, const llvm::Twine& name = "");
     llvm::Value* CreateGEP(
@@ -205,8 +224,9 @@ public:
     llvm::Instruction* CallGCReadAgg(llvm::StructType* structType, std::vector<llvm::Value*> args);
     llvm::Instruction* CallGCReadStaticRef(const std::vector<llvm::Value*>& args);
     llvm::Instruction* CallGCReadStaticAgg(llvm::StructType* type, std::vector<llvm::Value*> args);
-    llvm::Instruction* CallGCWrite(std::vector<llvm::Value*> args);
-    llvm::Instruction* CallGCWriteAgg(llvm::StructType* structType, std::vector<llvm::Value*> args);
+    llvm::Instruction* CallGCWrite(std::vector<llvm::Value*> args, ModalWriteKind writeKind = ModalWriteKind::NONE);
+    llvm::Instruction* CallGCWriteAgg(
+        llvm::StructType* structType, std::vector<llvm::Value*> args, ModalWriteKind writeKind = ModalWriteKind::NONE);
     llvm::Instruction* CallGCWriteStaticRef(const std::vector<llvm::Value*>& args);
     llvm::Instruction* CallGCWriteStaticAgg(llvm::StructType* type, std::vector<llvm::Value*> args);
     llvm::Instruction* CreateWriteBarrierForGlobalVariable(const CGValue& value, const CGValue& globalVar);
@@ -261,6 +281,7 @@ public:
 
     llvm::Value* CallIntrinsicRef2Null(llvm::Value* value);
     llvm::Value* CreateStringLiteral(const std::string& str);
+    llvm::Value* CreateLocalStringLiteral(const std::string& str);
 
     void CallArrayInit(
         llvm::Value* arrPtr, llvm::Value* arrayLen, llvm::Value* elemValue, const CHIR::RawArrayType& arrTy);
@@ -336,8 +357,8 @@ public:
     llvm::Value* CallIntrinsicForUninitialized(const CHIR::Type& ty);
     ///*----------------- Array related --------------------//
     llvm::Value* CallArrayIntrinsicGetSize(llvm::Value* array);
-    void CallArrayIntrinsicSet(
-        const CHIR::RawArrayType& arrTy, llvm::Value* array, llvm::Value* index, CGValue& cgVal, bool isChecked);
+    void CallArrayIntrinsicSet(const CHIR::RawArrayType& arrTy, llvm::Value* array, llvm::Value* index, CGValue& cgVal,
+        bool isChecked, ModalWriteKind writeKind);
     llvm::Value* CallArrayIntrinsicGet(
         const CHIR::RawArrayType& arrTy, llvm::Value* array, llvm::Value* index, bool isChecked);
 #ifdef CANGJIE_CODEGEN_CJNATIVE_BACKEND
@@ -362,6 +383,9 @@ public:
     llvm::Value* CallAtomicIntrinsics(const CHIR::IntrinsicBase& intrinsic, const std::vector<CGValue*>& args);
     llvm::Value* CallAtomicPrimitiveIntrinsics(
         const CHIR::IntrinsicBase& intrinsic, const std::vector<CGValue*>& args, llvm::Value* fieldPtr);
+    void EmitPCTMarkInstrumented();
+    llvm::Value* EmitPCTDispatcherCall(
+        const std::string& nameAndSignature, llvm::ArrayRef<llvm::Value*> extraArgs = llvm::None);
 
     ///*----------------- Array related --------------------//
     void CallArrayIntrinsicIndexCheck(llvm::Value* array, llvm::Value* index);
@@ -383,8 +407,8 @@ public:
     llvm::Value* ReleaseRawData(const CHIR::IntrinsicBase& intrinsic);
     ///*----------------- Class related --------------------//
 #ifdef CANGJIE_CODEGEN_CJNATIVE_BACKEND
-    llvm::Value* CallClassIntrinsicAlloc(const CHIR::Type& type);
-    llvm::Instruction* CallClassIntrinsicAlloc(const std::vector<llvm::Value*>& parameters);
+    llvm::Value* CallClassIntrinsicAlloc(const CHIR::Type& type, bool isLocal);
+    llvm::Instruction* CallClassIntrinsicAlloc(const std::vector<llvm::Value*>& parameters, bool isLocal);
 #endif
     llvm::Value* CallClassIntrinsicInstanceOf(llvm::Value* instance, const CHIR::Type* targetTy);
     llvm::Value* CallArrayIntrinsicAllocWithConstantContent(llvm::Value* array, const std::vector<CGValue*>& args,
@@ -392,8 +416,8 @@ public:
     llvm::Value* CreateEnumGEP(const CHIR::Field& field);
 #ifdef CANGJIE_CODEGEN_CJNATIVE_BACKEND
     llvm::Value* AllocateArray(const CHIR::RawArrayType& rawArrayType, llvm::Value* length);
-    llvm::Function* GetArrayNonGenericElemMalloc() const;
-    llvm::Function* GetArrayGenericElemMalloc() const;
+    llvm::Function* GetArrayNonGenericElemMalloc(bool isLocal) const;
+    llvm::Function* GetArrayGenericElemMalloc(bool isLocal) const;
     llvm::Value* InitArrayFilledWithConstant(llvm::Value* array, const CHIR::RawArrayType& arrTy,
         const std::vector<llvm::Constant*>& arrayConstantElems, const std::string& serialized);
     void CreateCopyTo(ArrayCopyToInfo arrayCopyToInfo);
@@ -411,7 +435,11 @@ public:
     llvm::Value* GetTypeForTypeParameter(llvm::Value* typeInfo);
     llvm::Value* GetTypeArgsFromTypeInfo(llvm::Value* typeInfo);
     llvm::Value* GetTypeInfoFromTiArray(llvm::Value* tiArray, std::size_t index, const std::string& name = "");
-    llvm::Value* GetTypeInfoFromObject(llvm::Value* obj);
+    // `mayBeLocal` tells whether the object may be a local-region object. The object header packs
+    // the object state into its high 16 bits, so the raw header word is only a valid TypeInfo
+    // pointer for objects that are provably on the heap. Pass false only when the static type of
+    // `obj` has no local modal (`@~local`), where Sema guarantees it never holds a local object.
+    llvm::Value* GetTypeInfoFromObject(llvm::Value* obj, bool mayBeLocal);
     llvm::Value* GetPayloadFromObject(llvm::Value* obj);
 
     // `canChangeBB` is just used in `CJNativeExtensionDef.cpp`, it is a workaround for now :(
@@ -431,15 +459,15 @@ public:
     llvm::Instruction* CallIntrinsicIsSubtype(const std::vector<llvm::Value*>& parameters);
     llvm::Instruction* CallIntrinsicIsTupleTypeOf(const std::vector<llvm::Value*>& parameters);
     llvm::Instruction* CallIntrinsicIsTypeEqualTo(const std::vector<llvm::Value*>& parameters);
-    llvm::Instruction* CallIntrinsicAllocaGeneric(const std::vector<llvm::Value*>& parameters);
-    llvm::Instruction* CallIntrinsicGCWriteGeneric(const std::vector<llvm::Value*>& parameters);
+    llvm::Instruction* CallIntrinsicAllocaGeneric(const std::vector<llvm::Value*>& parameters, bool isLocal = false);
+    llvm::Instruction* CallIntrinsicGCWriteGeneric(const std::vector<llvm::Value*>& parameters, bool isLocal = false);
     llvm::Instruction* CallGCWriteGenericPayload(const std::vector<llvm::Value*>& parameters);
     llvm::Instruction* CallGCReadGeneric(const std::vector<llvm::Value*>& parameters);
     llvm::Instruction* CallIntrinsicMTable(const std::vector<llvm::Value*>& parameters);
     llvm::Instruction* CallIntrinsicMethodOuterType(const std::vector<llvm::Value*>& parameters);
     llvm::Instruction* CallIntrinsicGetVTableFunc(
         llvm::Value* ti, llvm::Value* introTypeIdx, llvm::Value* funcOffset, llvm::Value* introTI);
-    llvm::Instruction* CallIntrinsicAssignGeneric(const std::vector<llvm::Value*>& parameters);
+    llvm::Instruction* CallIntrinsicAssignGeneric(const std::vector<llvm::Value*>& parameters, bool isLocal = false);
 
     llvm::Value* CreateTypeInfoIsReferenceCall(llvm::Value* ti);
     llvm::Value* CreateTypeInfoIsReferenceCall(const CHIR::Type& chirType);

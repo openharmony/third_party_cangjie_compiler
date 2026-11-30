@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "Desugar/AfterTypeCheck.h"
+#include "NativeFFI/ArkTS/FunctionSource.h"
 
 #include "AutoBoxing.h"
 #include "ExtraScopes.h"
@@ -47,25 +48,25 @@ using namespace TypeCheckUtil;
 using namespace Sema::Desugar::AfterTypeCheck;
 
 namespace {
-OwnedPtr<TypeConvExpr> CreateConvInt64(VarDecl& vd, Ty& ty)
+OwnedPtr<TypeConvExpr> CreateConvInt64(VarDecl& vd, ModalTy ty)
 {
     auto convType = MakeOwnedNode<PrimitiveType>();
     convType->kind = TypeKind::TYPE_INT64;
-    convType->SetTy(&ty);
+    convType->SetTy(ty);
     auto numConv = MakeOwnedNode<TypeConvExpr>();
     numConv->type = std::move(convType);
     numConv->expr = CreateRefExpr(vd);
-    numConv->expr->SetTy(&ty);
-    numConv->SetTy(&ty);
+    numConv->expr->SetTy(ty);
+    numConv->SetTy(ty);
     return numConv;
 }
 
-OwnedPtr<FuncDecl> CreateMainInvokeDecl(OwnedPtr<FuncBody>&& funcBody, const FuncDecl& mainFunc, Ty& funcTy)
+OwnedPtr<FuncDecl> CreateMainInvokeDecl(OwnedPtr<FuncBody>&& funcBody, const FuncDecl& mainFunc, ModalTy funcTy)
 {
     auto mainInvokeFunc = MakeOwnedNode<FuncDecl>();
     funcBody->funcDecl = mainInvokeFunc.get();
     mainInvokeFunc->toBeCompiled = mainFunc.toBeCompiled;
-    mainInvokeFunc->SetTy(&funcTy);
+    mainInvokeFunc->SetTy(funcTy);
     mainInvokeFunc->identifier = MAIN_INVOKE;
     mainInvokeFunc->funcBody = std::move(funcBody);
     mainInvokeFunc->moduleName = mainFunc.moduleName;
@@ -102,7 +103,7 @@ void TrySetMappedExprForProp(Expr& expr, Ptr<Expr> mapExpr)
 }
 
 std::vector<OwnedPtr<FuncArg>> GetFuncArgsForDesugaredPropDecl(
-    TypeManager& tyMgr, Expr& expr, Ty& propTy, Ptr<Expr> mapExpr, FuncDecl& getFunc)
+    TypeManager& tyMgr, Expr& expr, ModalTy propTy, Ptr<Expr> mapExpr, FuncDecl& getFunc)
 {
     std::vector<OwnedPtr<FuncArg>> args;
     TokenKind op = TokenKind::ADD;
@@ -126,7 +127,7 @@ std::vector<OwnedPtr<FuncArg>> GetFuncArgsForDesugaredPropDecl(
         // IncOrDecExpr only support primitive types, so this will never have operator overloading.
         auto& ide = static_cast<IncOrDecExpr&>(expr);
         op = ide.op == TokenKind::INCR ? TokenKind::ADD : TokenKind::SUB;
-        rightExpr = CreateLitConstExpr(LitConstKind::INTEGER, "1", &propTy);
+        rightExpr = CreateLitConstExpr(LitConstKind::INTEGER, "1", propTy);
     } else {
         // Caller guarantees the expr's kind only be ASSIGN_EXPR or INC_OR_DEC_EXPR.
         CJC_ABORT();
@@ -138,7 +139,7 @@ std::vector<OwnedPtr<FuncArg>> GetFuncArgsForDesugaredPropDecl(
     auto leftBaseExpr = mapExpr ? CreateMemberAccess(ASTCloner::Clone(mapExpr), getFunc)
                                 : OwnedPtr<Expr>(CreateRefExpr(getFunc).release());
     // 'getFunc' may be generic type, which need to be update to real used type.
-    leftBaseExpr->SetTy(tyMgr.GetFunctionTy({}, &propTy));
+    leftBaseExpr->SetTy(ModalTy{tyMgr.GetFunctionTy({}, propTy)});
     auto isMemberAccessSuperCall = false;
     if (auto ma = DynamicCast<MemberAccess*>(leftBaseExpr.get()); ma) {
         CJC_NULLPTR_CHECK(ma->baseExpr);
@@ -153,23 +154,107 @@ std::vector<OwnedPtr<FuncArg>> GetFuncArgsForDesugaredPropDecl(
     auto leftExpr = CreateCallExpr(std::move(leftBaseExpr), {});
     leftExpr->callKind = isMemberAccessSuperCall ? CallKind::CALL_SUPER_FUNCTION : CallKind::CALL_DECLARED_FUNCTION;
     leftExpr->resolvedFunction = &getFunc;
-    leftExpr->SetTy(&propTy);
+    leftExpr->SetTy(propTy);
     auto binaryExpr = CreateBinaryExpr(std::move(leftExpr), std::move(rightExpr), op);
     CopyBasicInfo(&expr, binaryExpr.get());
     args.emplace_back(CreateFuncArg(std::move(binaryExpr)));
     return args;
 }
 
+OwnedPtr<Expr> CreateSetterBaseExpr(
+    TypeManager& tyMgr, Expr& subExpr, FuncDecl& setFunc, Ptr<Expr>& basePtr, bool& isMemberAccessSuperCall)
+{
+    auto baseExpr = subExpr.astKind == ASTKind::MEMBER_ACCESS
+        ? CreateMemberAccess(ASTCloner::Clone(RawStaticCast<MemberAccess*>(&subExpr)->baseExpr.get()), setFunc)
+        : OwnedPtr<Expr>(CreateRefExpr(setFunc).release());
+    baseExpr->SetTy({tyMgr.GetFunctionTy({subExpr.GetTy()}, {TypeManager::GetPrimitiveTy(TypeKind::TYPE_UNIT)})});
+    CopyBasicInfo(&subExpr, baseExpr.get());
+    if (auto ma = DynamicCast<MemberAccess*>(baseExpr.get())) {
+        CJC_NULLPTR_CHECK(ma->baseExpr);
+        basePtr = ma->baseExpr.get();
+        if (auto ref = DynamicCast<RefExpr*>(basePtr); ref) {
+            isMemberAccessSuperCall = ref->isSuper;
+        }
+        if (auto target = basePtr->GetTarget(); !target || !target->IsNominalDecl()) {
+            ma->baseExpr->mapExpr = basePtr;
+        }
+    }
+    return baseExpr;
+}
+
+void DesugarCompoundSetForPropDecl(TypeManager& tyMgr, Expr& expr, Expr& subExpr, PropDecl& propDecl)
+{
+    auto [getFunc, setFunc] = GetUsableGetterSetterForProperty(propDecl);
+    if (!getFunc || !setFunc) {
+        return;
+    }
+    subExpr.EnableAttr(Attribute::UNREACHABLE);
+    Ptr<Expr> basePtr = nullptr;
+    bool isMemberAccessSuperCall = false;
+    auto baseExpr = CreateSetterBaseExpr(tyMgr, subExpr, *setFunc, basePtr, isMemberAccessSuperCall);
+    auto args = GetFuncArgsForDesugaredPropDecl(tyMgr, expr, subExpr.GetTy(), basePtr, *getFunc);
+    auto lastCallExpr = CreateCallExpr(std::move(baseExpr), std::move(args));
+    CopyBasicInfo(&subExpr, lastCallExpr.get());
+    lastCallExpr->callKind = isMemberAccessSuperCall ? CallKind::CALL_SUPER_FUNCTION : CallKind::CALL_DECLARED_FUNCTION;
+    lastCallExpr->resolvedFunction = setFunc;
+    lastCallExpr->SetTy(ModalTy{TypeManager::GetPrimitiveTy(TypeKind::TYPE_UNIT)});
+    AddCurFile(*lastCallExpr, expr.curFile);
+    lastCallExpr->EnableAttr(Attribute::SIDE_EFFECT);
+    expr.desugarExpr = std::move(lastCallExpr);
+}
+
+void DesugarSimpleSetForPropDecl(TypeManager& tyMgr, AssignExpr& expr, PropDecl& propDecl)
+{
+    CJC_NULLPTR_CHECK(expr.leftValue);
+    auto& subExpr = *expr.leftValue;
+    auto setFunc = GetUsableAccessorForProperty(propDecl, false);
+    if (!setFunc) {
+        return;
+    }
+    subExpr.EnableAttr(Attribute::UNREACHABLE);
+    Ptr<Expr> basePtr = nullptr;
+    bool isMemberAccessSuperCall = false;
+    auto baseExpr = CreateSetterBaseExpr(tyMgr, subExpr, *setFunc, basePtr, isMemberAccessSuperCall);
+    auto argExpr = ASTCloner::Clone(StaticCast<AssignExpr&>(expr).rightExpr.get());
+    TrySetMappedExprForProp(*argExpr, basePtr);
+    std::vector<OwnedPtr<FuncArg>> args;
+    args.emplace_back(CreateFuncArg(std::move(argExpr)));
+    auto lastCallExpr = CreateCallExpr(std::move(baseExpr), std::move(args));
+    CopyBasicInfo(&subExpr, lastCallExpr.get());
+    lastCallExpr->callKind = isMemberAccessSuperCall ? CallKind::CALL_SUPER_FUNCTION : CallKind::CALL_DECLARED_FUNCTION;
+    lastCallExpr->resolvedFunction = setFunc;
+    lastCallExpr->SetTy({TypeManager::GetPrimitiveTy(TypeKind::TYPE_UNIT)});
+    AddCurFile(*lastCallExpr, expr.curFile);
+    expr.desugarExpr = std::move(lastCallExpr);
+}
+
+void UpdatePosForMacroExpandedNodes(const std::vector<Ptr<AST::Package>>& pkgs)
+{
+    auto visit = [](Ptr<Node> curNode) -> VisitAction {
+        if (!curNode->curMacroCall) {
+            return VisitAction::WALK_CHILDREN;
+        }
+        curNode->begin = curNode->GetDebugPos(curNode->begin);
+        curNode->end = curNode->GetDebugPos(curNode->end);
+        return VisitAction::WALK_CHILDREN;
+    };
+    for (auto pkg : pkgs) {
+        AST::Walker walker(pkg, visit);
+        walker.Walk();
+    }
+}
+} // namespace
+
 /**
  * Desugar of propDecl get is happened after sema well-typed.
  */
-void DesugarGetForPropDecl(TypeManager& tyMgr, Expr& expr)
+void TypeChecker::TypeCheckerImpl::DesugarGetForPropDecl(Expr& expr)
 {
     // 1. Do not desugar for expression which already has desugared result.
     // 2. Do not desugar as property get for left value.
     // 3. Do not desugar for unreadchable node.
     // 4. Do not desugar for non-reference node.
-    bool ignored = expr.desugarExpr || !Ty::IsTyCorrect(expr.GetTy()) || expr.TestAttr(Attribute::LEFT_VALUE) ||
+    bool ignored = expr.desugarExpr || !expr.GetTy().IsCorrect() || expr.TestAttr(Attribute::LEFT_VALUE) ||
         expr.TestAttr(Attribute::UNREACHABLE) || !expr.IsReferenceExpr();
     if (ignored) {
         return;
@@ -178,9 +263,9 @@ void DesugarGetForPropDecl(TypeManager& tyMgr, Expr& expr)
     if (!target || target->astKind != ASTKind::PROP_DECL) {
         return;
     }
-    auto propDecl = StaticAs<ASTKind::PROP_DECL>(target);
-    auto getFunc = GetUsedMemberDecl(*propDecl, true);
-    if (getFunc->astKind != ASTKind::FUNC_DECL) {
+    auto propDecl = StaticCast<PropDecl>(target);
+    auto getFunc = GetUsableAccessorForProperty(*propDecl, true);
+    if (!getFunc) {
         return;
     }
     OwnedPtr<Expr> baseExpr;
@@ -197,7 +282,7 @@ void DesugarGetForPropDecl(TypeManager& tyMgr, Expr& expr)
         baseExpr = CreateRefExpr(*getFunc);
     }
     // 'getFunc' may be generic type, which need to be update to real used type.
-    baseExpr->SetTy(tyMgr.GetFunctionTy({}, expr.GetTy()));
+    baseExpr->SetTy({typeManager.GetFunctionTy({}, expr.GetTy())});
     CopyBasicInfo(&expr, baseExpr.get());
     auto lastCallExpr = CreateCallExpr(std::move(baseExpr), {});
     lastCallExpr->callKind = isMemberAccessSuperCall ? CallKind::CALL_SUPER_FUNCTION : CallKind::CALL_DECLARED_FUNCTION;
@@ -211,9 +296,9 @@ void DesugarGetForPropDecl(TypeManager& tyMgr, Expr& expr)
 /**
  * Desugar of propDecl set is happened after sema well-typed.
  */
-void DesugarSetForPropDecl(TypeManager& tyMgr, Expr& expr)
+void TypeChecker::TypeCheckerImpl::DesugarSetForPropDecl(Expr& expr)
 {
-    if (expr.desugarExpr || !Ty::IsTyCorrect(expr.GetTy())) {
+    if (expr.desugarExpr || !expr.GetTy().IsCorrect()) {
         return;
     }
     Ptr<Expr> subExpr = nullptr;
@@ -229,74 +314,23 @@ void DesugarSetForPropDecl(TypeManager& tyMgr, Expr& expr)
         isCompound = static_cast<const AssignExpr&>(expr).isCompound || expr.TestAttr(Attribute::SIDE_EFFECT);
         expr.DisableAttr(Attribute::SIDE_EFFECT);
     }
-    if (!subExpr || !Ty::IsTyCorrect(subExpr->GetTy())) {
+    if (!subExpr || !subExpr->GetTy().IsCorrect()) {
         return;
     }
     auto propDecl = DynamicCast<PropDecl*>(subExpr->GetTarget());
     if (propDecl == nullptr || !propDecl->isVar) {
         return;
     }
-    auto [getFunc, setFunc] = GetUsableGetterSetterForProperty(*propDecl);
-    if (!getFunc || !setFunc) {
+    if (isCompound) {
+        // A compound assignment ('w.p += x') and an increment ('w.p++') read the
+        // property through its getter before writing it, so the ArkTS write-only
+        // contract applies even though the node is a left value.
+        Native::FFI::ArkTS::CheckArkTSWriteOnlyCompoundTarget(*subExpr, diag);
+        DesugarCompoundSetForPropDecl(typeManager, expr, *subExpr, *propDecl);
         return;
     }
-    // Original 'subExpr' should not be checked for further.
-    subExpr->EnableAttr(Attribute::UNREACHABLE);
-
-    // Since current desugar happens inside sema stage, we cannot use 'move' to create new node.
-    auto baseExpr = subExpr->astKind == ASTKind::MEMBER_ACCESS
-        ? CreateMemberAccess(ASTCloner::Clone(RawStaticCast<MemberAccess*>(subExpr)->baseExpr.get()), *setFunc)
-        : OwnedPtr<Expr>(CreateRefExpr(*setFunc).release());
-    // 'setFunc' may be generic type, which need to be update to real used type.
-    baseExpr->SetTy(tyMgr.GetFunctionTy({subExpr->GetTy()}, TypeManager::GetPrimitiveTy(TypeKind::TYPE_UNIT)));
-    CopyBasicInfo(subExpr, baseExpr.get());
-    Ptr<Expr> basePtr = nullptr;
-    // For refExpr case, 'a += b' is desugared to aSet(aGet() + b), there is no side effect to be handle.
-    // For memberAccess case, the baseExpr of memberAccess should be mapped to one expression to avoid side effect.
-    // eg: a.b += c ===> a.bSet(a.bGet() + c)
-    // the 'a' part should only be generated once. This is guaranteed by setting both 'a' 's 'mapExpr' to same 'a',
-    // then CHIR will only generate 'a' once.
-    bool isMemberAccessSuperCall = false;
-    if (auto ma = DynamicCast<MemberAccess*>(baseExpr.get())) {
-        CJC_NULLPTR_CHECK(ma->baseExpr);
-        basePtr = ma->baseExpr.get();
-        if (auto ref = DynamicCast<RefExpr*>(basePtr); ref) {
-            isMemberAccessSuperCall = ref->isSuper;
-        }
-        if (auto target = basePtr->GetTarget(); !target || !target->IsNominalDecl()) {
-            ma->baseExpr->mapExpr = basePtr;
-        }
-    }
-    auto args = GetFuncArgsForDesugaredPropDecl(tyMgr, expr, *subExpr->GetTy(), basePtr, *getFunc);
-    auto lastCallExpr = CreateCallExpr(std::move(baseExpr), std::move(args));
-    CopyBasicInfo(subExpr, lastCallExpr.get());
-    lastCallExpr->callKind = isMemberAccessSuperCall ? CallKind::CALL_SUPER_FUNCTION : CallKind::CALL_DECLARED_FUNCTION;
-    lastCallExpr->resolvedFunction = setFunc;
-    // Setter of propDecl must be unit type.
-    lastCallExpr->SetTy(TypeManager::GetPrimitiveTy(TypeKind::TYPE_UNIT));
-    AddCurFile(*lastCallExpr, expr.curFile);
-    if (isCompound) {
-        lastCallExpr->EnableAttr(Attribute::SIDE_EFFECT);
-    }
-    expr.desugarExpr = std::move(lastCallExpr);
+    DesugarSimpleSetForPropDecl(typeManager, StaticCast<AssignExpr&>(expr), *propDecl);
 }
-
-void UpdatePosForMacroExpandedNodes(const std::vector<Ptr<AST::Package>>& pkgs)
-{
-    auto visit = [](Ptr<AST::Node> curNode) -> AST::VisitAction {
-        if (!curNode->curMacroCall) {
-            return AST::VisitAction::WALK_CHILDREN;
-        }
-        curNode->begin = curNode->GetDebugPos(curNode->begin);
-        curNode->end = curNode->GetDebugPos(curNode->end);
-        return AST::VisitAction::WALK_CHILDREN;
-    };
-    for (auto pkg : pkgs) {
-        AST::Walker walker(pkg, visit);
-        walker.Walk();
-    }
-}
-} // namespace
 
 void TypeChecker::PerformDesugarAfterSema(std::vector<Ptr<Package>>& pkgs) const
 {
@@ -310,6 +344,7 @@ void TypeChecker::TypeCheckerImpl::PerformDesugarAfterSema(std::vector<Ptr<AST::
     for (auto& pkg : pkgs) {
         PerformDesugarAfterTypeCheck(*ci->pkgCtxMap[pkg], *pkg);
         TryDesugarForCoalescing(*pkg);
+        DesugarExtern(*ci->pkgCtxMap[pkg], *pkg);
         AutoBoxing autoBox(typeManager);
         autoBox.AddOptionBox(*pkg);
     }
@@ -351,7 +386,7 @@ void TypeChecker::TypeCheckerImpl::GenerateMainInvoke()
     auto mainFunc = RawStaticCast<FuncDecl*>(*mainFunctionMap.begin()->second.begin());
     CJC_ASSERT(mainFunc && mainFunc->curFile && mainFunc->curFile->curPackage);
     auto packageHasMain = mainFunc->curFile->curPackage;
-    auto funcTy = DynamicCast<FuncTy*>(mainFunc->GetTy());
+    auto funcTy = DynamicCast<FuncTy>(mainFunc->DataTy());
     // Do not generate mainInvoke if any of the following condition satisfies:
     // 1. target is a library, not an executable (-c or --output-type=staticlib or --output-type=dylib)
     // 2. main function is in imported package. (can be remove when strategy of main importation is updated).
@@ -368,13 +403,13 @@ void TypeChecker::TypeCheckerImpl::GenerateMainInvoke()
     }
     auto mainTy = funcTy->retTy;
     auto int64Ty = TypeManager::GetPrimitiveTy(TypeKind::TYPE_INT64);
-    auto mainInvokeTy = typeManager.GetFunctionTy(funcTy->paramTys, int64Ty);
+    auto mainInvokeTy = typeManager.GetFunctionTy(funcTy->paramTys, {int64Ty});
 
     // Creat mainInvoke function: "func $mainInvoke(v:Array<String>)" or "func $mainInvoke()".
     OwnedPtr<FuncBody> funcBody = MakeOwnedNode<FuncBody>();
-    funcBody->SetTy(mainInvokeTy);
+    funcBody->SetTy({mainInvokeTy});
     funcBody->body = MakeOwnedNode<Block>();
-    funcBody->body->SetTy(mainInvokeTy);
+    funcBody->body->SetTy({mainInvokeTy});
     auto funcParamList = MakeOwnedNode<FuncParamList>();
     Ptr<VarDecl> argPtr = nullptr;
     if (!mainFunc->funcBody->paramLists[0]->params.empty()) {
@@ -394,18 +429,17 @@ void TypeChecker::TypeCheckerImpl::GenerateMainInvoke()
     auto retVal = CreateVarDecl("retVal", std::move(callMain));
     // Create "return Int64(retVal)" or "return 0".
     OwnedPtr<ReturnExpr> retExpr = mainTy->IsInteger()
-        ? CreateReturnExpr(CreateConvInt64(*retVal, *int64Ty), funcBody.get())
-        : CreateReturnExpr(CreateLitConstExpr(LitConstKind::INTEGER, "0", int64Ty), funcBody.get());
-    retExpr->SetTy(TypeManager::GetNothingTy());
+        ? CreateReturnExpr(CreateConvInt64(*retVal, {int64Ty}), funcBody.get())
+        : CreateReturnExpr(CreateLitConstExpr(LitConstKind::INTEGER, "0", ModalTy{int64Ty}), funcBody.get());
+    retExpr->SetTy({TypeManager::GetNothingTy()});
     funcBody->body->body.emplace_back(std::move(retVal));
     funcBody->body->body.emplace_back(std::move(retExpr));
-    mainFunc->curFile->decls.emplace_back(CreateMainInvokeDecl(std::move(funcBody), *mainFunc, *mainInvokeTy));
+    mainFunc->curFile->decls.emplace_back(CreateMainInvokeDecl(std::move(funcBody), *mainFunc, {mainInvokeTy}));
 }
 
 // Perform desugar after typecheck before generic instantiation.
 void TypeChecker::TypeCheckerImpl::DesugarForPropDecl(Node& pkg)
 {
-    Utils::ProfileRecorder recorder("Post TypeCheck", "DesugarForPropDecl");
     Walker(&pkg, [this](Ptr<Node> node) -> VisitAction {
         if (node->TestAnyAttr(Attribute::HAS_BROKEN, Attribute::IS_BROKEN)) {
             return VisitAction::SKIP_CHILDREN;
@@ -413,11 +447,11 @@ void TypeChecker::TypeCheckerImpl::DesugarForPropDecl(Node& pkg)
         switch (node->astKind) {
             case ASTKind::REF_EXPR:
             case ASTKind::MEMBER_ACCESS:
-                DesugarGetForPropDecl(typeManager, *StaticAs<ASTKind::EXPR>(node));
+                DesugarGetForPropDecl(*StaticCast<Expr>(node));
                 break;
             case ASTKind::ASSIGN_EXPR:
             case ASTKind::INC_OR_DEC_EXPR:
-                DesugarSetForPropDecl(typeManager, *StaticAs<ASTKind::EXPR>(node));
+                DesugarSetForPropDecl(*StaticCast<Expr>(node));
                 break;
             default:
                 break;
@@ -461,7 +495,7 @@ void TypeChecker::TypeCheckerImpl::PerformDesugarAfterTypeCheck(ASTContext& ctx,
             }
             case ASTKind::LIT_CONST_EXPR: {
                 auto lce = StaticAs<ASTKind::LIT_CONST_EXPR>(node);
-                if (lce->siExpr && Ty::IsTyCorrect(lce->GetTy())) {
+                if (lce->siExpr && lce->GetTy().IsCorrect()) {
                     DesugarStrInterpolationExpr(ctx, *lce);
                 }
                 break;
@@ -512,8 +546,7 @@ void TypeChecker::TypeCheckerImpl::PerformDesugarAfterTypeCheck(ASTContext& ctx,
     Walker(&pkg, preVisit).Walk();
 }
 
-Ptr<AST::Ty> TypeChecker::TypeCheckerImpl::SynthesizeWithoutRecover(
-    const CheckerContext& ctx, Ptr<AST::Node> node)
+AST::ModalTy TypeChecker::TypeCheckerImpl::SynthesizeWithoutRecover(const CheckerContext& ctx, Ptr<AST::Node> node)
 {
     CJC_NULLPTR_CHECK(node);
     ctx.Ctx().ClearTypeCheckCache(*node);    // ensure newly created nodes have no related cache
@@ -535,7 +568,7 @@ OwnedPtr<AST::FuncDecl> TypeChecker::TypeCheckerImpl::CreateToAny(AST::Decl& out
     CJC_NULLPTR_CHECK(anyDecl);
     funcBody->retType = CreateRefType(*anyDecl);
 
-    funcBody->SetTy(typeManager.GetFunctionTy({}, typeManager.GetAnyTy()));
+    funcBody->SetTy({typeManager.GetFunctionTy({}, {typeManager.GetAnyTy()})});
 
     auto fromTy = outerDecl.GetTy();
     auto funcParamList = MakeOwned<FuncParamList>();
@@ -545,7 +578,7 @@ OwnedPtr<AST::FuncDecl> TypeChecker::TypeCheckerImpl::CreateToAny(AST::Decl& out
     xRef->SetTy(fromTy);
     xRef->EnableAttr(Attribute::NO_REFLECT_INFO);
     auto returnExpr = CreateReturnExpr(std::move(xRef), funcBody.get());
-    returnExpr->SetTy(TypeManager::GetNothingTy());
+    returnExpr->SetTy({TypeManager::GetNothingTy()});
     funcBody->body->body.push_back(std::move(returnExpr));
 
     auto toAnyFunc = CreateFuncDecl(std::string(TO_ANY), std::move(funcBody));

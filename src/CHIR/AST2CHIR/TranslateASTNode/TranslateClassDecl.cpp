@@ -25,8 +25,8 @@ Ptr<Value> Translator::Visit(const AST::ClassDecl& decl)
 
 void Translator::SetClassSuperClass(ClassDef& classDef, const AST::ClassLikeDecl& decl)
 {
-    if (auto astTy = DynamicCast<AST::ClassTy*>(decl.GetTy()); astTy && astTy->GetSuperClassTy() != nullptr) {
-        auto type = TranslateType(*astTy->GetSuperClassTy());
+    if (auto astTy = DynamicCast<AST::ClassTy*>(decl.DataTy()); astTy && astTy->GetSuperClassTy() != nullptr) {
+        auto type = TranslateType(AST::ModalTy{astTy->GetSuperClassTy()});
         // The super class must be of the reference.
         CJC_ASSERT(type->IsRef());
         if (!classDef.HasSuperClass()) {
@@ -39,7 +39,7 @@ void Translator::SetClassSuperClass(ClassDef& classDef, const AST::ClassLikeDecl
 void Translator::SetClassImplementedInterface(ClassDef& classDef, const AST::ClassLikeDecl& decl)
 {
     for (auto& superInterfaceTy : decl.GetStableSuperInterfaceTys()) {
-        auto type = TranslateType(*superInterfaceTy);
+        auto type = TranslateType(AST::ModalTy{superInterfaceTy});
         // The interface must be of the reference.
         CJC_ASSERT(type->IsRef());
         auto realType = StaticCast<ClassType*>(StaticCast<RefType*>(type)->GetBaseType());
@@ -53,7 +53,7 @@ void Translator::TranslateClassLikeDecl(ClassDef& classDef, const AST::ClassLike
     CreateAnnotationInfo<ClassDef>(decl, classDef, &classDef);
 
     // set type
-    auto classTy = TranslateType(*decl.GetTy());
+    auto classTy = TranslateType(decl.GetTy());
     auto baseTy = StaticCast<ClassType*>(RawStaticCast<RefType*>(classTy)->GetBaseType());
     classDef.SetType(*baseTy);
     bool isImportedInstantiated =
@@ -106,7 +106,7 @@ void Translator::AddMemberVarDecl(CustomTypeDef& def, const AST::VarDecl& decl)
             CreateAnnotationInfo<GlobalVar>(decl, *staticVar, &def);
         }
     } else {
-        Ptr<Type> ty = TranslateType(*decl.GetTy());
+        Ptr<Type> ty = TranslateType(decl.GetTy());
         auto loc = TranslateLocation(decl);
         MemberVarInfo varInfo{
             .name = decl.identifier,
@@ -146,8 +146,27 @@ Function* Translator::ClearOrCreateVarInitFunc(const AST::Decl& decl)
     Function* func = nullptr;
     BlockGroup* body = nullptr;
     auto mangledName = decl.mangledName + POSTFIX;
+
+    auto returnTy = decl.GetTy();
+    if (auto varDecl = DynamicCast<AST::VarDecl>(&decl)) {
+        if (varDecl->initializer) {
+            returnTy = varDecl->initializer->GetTy();
+        }
+    }
+    CJC_ASSERT(returnTy);
+
+    auto returnType = (&decl == &outerDecl) ? builder.GetUnitTy() : TranslateType(returnTy);
+
     if (func = TryGetFromCache<Value, Function>(GLOBAL_VALUE_PREFIX + mangledName, deserializedVals); func) {
-        // found deserialized one
+        // Found the deserialized one. Its signature was built from the common part's initializer,
+        // while the body below is re-translated from this side's initializer. If the two
+        // initializers have different types (e.g. another struct conforming to the declared
+        // interface type), the stale return type leaves the new body inconsistent with its own
+        // signature and with the conversion the caller emits, so refresh it. Only the return
+        // type can differ; the deserialized parameters and signature flags are kept as is.
+        auto oldFuncType = func->GetFuncType();
+        func->SetType(*builder.GetType<FuncType>(oldFuncType->GetParamTypes(), returnType,
+            oldFuncType->HasVarArg(), oldFuncType->IsCFunc(), oldFuncType->GetModalInfo()));
         body = builder.CreateBlockGroup(*func);
         func->ReplaceBody(*body);
         func->SetDebugLocation(DebugLocation());
@@ -157,15 +176,6 @@ Function* Translator::ClearOrCreateVarInitFunc(const AST::Decl& decl)
         auto pkgName = outerDecl.fullPackageName;
         const std::vector<Type*> params = {};
 
-        auto returnTy = decl.GetTy();
-        if (auto varDecl = DynamicCast<AST::VarDecl>(&decl)) {
-            if (varDecl->initializer) {
-                returnTy = varDecl->initializer->GetTy();
-            }
-        }
-        CJC_ASSERT(returnTy);
-
-        auto returnType = (&decl == &outerDecl) ? builder.GetUnitTy() : TranslateType(*returnTy);
         auto funcType = builder.GetType<FuncType>(params, returnType);
         funcType = AdjustVarInitType(*funcType, outerDecl, builder, chirTy);
         auto loc = DebugLocation(TranslateLocationWithoutScope(builder.GetChirContext(), decl.begin, decl.end));

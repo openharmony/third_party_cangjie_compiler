@@ -118,6 +118,10 @@ void CHIR2BCHIR::TranslateOthersExpression(Context& ctx, const Expression& expr)
             PushOpCodeWithAnnotations(ctx, OpCode::ABORT, expr);
             break;
         }
+        case ExprKind::START_REGION:
+        case ExprKind::END_REGION:
+            PushOpCodeWithAnnotations(ctx, OpCode::UNIT, expr);
+            break;
         default: {
             // unreachable
             CJC_ASSERT(false);

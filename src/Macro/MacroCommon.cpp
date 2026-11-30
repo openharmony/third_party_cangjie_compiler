@@ -14,14 +14,12 @@
 
 #include "cangjie/Macro/MacroCommon.h"
 
-#include <fstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
-#include "cangjie/Basic/Print.h"
 #include "cangjie/Basic/Utils.h"
 #include "cangjie/Lex/Lexer.h"
-#include "cangjie/Modules/ImportManager.h"
 #include "cangjie/Utils/FileUtil.h"
 #include "cangjie/Macro/TokenSerialization.h"
 #include "cangjie/Basic/DiagnosticEmitter.h"
@@ -156,7 +154,13 @@ bool CheckAddSpace(Token curToken, Token nextToken)
         std::pair<TokenKind, TokenKind>(TokenKind::LSQUARE, TokenKind::RSQUARE),
         std::pair<TokenKind, TokenKind>(TokenKind::IDENTIFIER, TokenKind::NOT),
         std::pair<TokenKind, TokenKind>(TokenKind::BITNOT, TokenKind::INIT)};
-    return tkSet.find(std::pair<TokenKind, TokenKind>(curToken.kind, nextToken.kind)) == tkSet.end();
+    if (tkSet.find(std::pair<TokenKind, TokenKind>(curToken.kind, nextToken.kind)) != tkSet.end()) {
+        return false;
+    }
+    // Keep local-mode modal pairs glued ('@~local' / '@local!' / '@local?'; NOTEQ is the
+    // lexer-merged form of '@local!' immediately followed by '='), otherwise the regenerated
+    // source loses the adjacency the parser requires.
+    return !IsModalSpecifierPair(curToken, nextToken);
 }
 } // namespace Cangjie
 
@@ -324,5 +328,60 @@ bool MacroExpandFailed(const std::vector<Token>& retTokens)
         return true;
     }
     return false;
+}
+
+namespace {
+size_t TokenSpanLength(const Token& token)
+{
+    return GetTokenLength(token.Value().size(), token.kind, token.delimiterNum);
+}
+
+[[maybe_unused]] Position EffectiveTokenEnd(const Token& tok)
+{
+    if (tok.End() != tok.Begin()) {
+        return tok.End();
+    }
+    // End unset on some macro tokens — recover span from Begin + length.
+    return tok.Begin() + TokenSpanLength(tok);
+}
+
+[[maybe_unused]] bool HasSourceColumnGap(const Token& prev, const Token& cur)
+{
+    return cur.Begin() > EffectiveTokenEnd(prev);
+}
+} // namespace
+
+bool IsModalAfterAt(const TokenVector& tokens, size_t atIndex, [[maybe_unused]] bool requireAdjacent)
+{
+    if (atIndex >= tokens.size() || tokens[atIndex].Value() != "@") {
+        return false;
+    }
+    // The parser accepts NL (and comments) between '@' and the mode pair — SeeingModalInfo
+    // looks ahead with LookAheadSkipNL. Macro token streams keep NL, so skip them here too;
+    // adjacency is required only inside the pair ('~' 'local' / 'local' '!'|'?'|NOTEQ).
+    auto skippable = [](const Token& t) { return t.kind == TokenKind::NL || t.kind == TokenKind::COMMENT; };
+    size_t pairBegin = atIndex + 1;
+    while (pairBegin < tokens.size() && skippable(tokens[pairBegin])) {
+        ++pairBegin;
+    }
+    if (pairBegin + 1 >= tokens.size()) {
+        return false;
+    }
+    if (!IsModalSpecifierPair(tokens[pairBegin], tokens[pairBegin + 1])) {
+        return false;
+    }
+#ifdef __ohos__
+    // local mode is not supported in OHOS builds, so '@local!' is not a modal.
+    // Keep in sync with ParserImpl::SeeingModalInfo.
+    return false;
+#else
+    if (!requireAdjacent) {
+        // Macro-emitted tokens may share a column until RefreshNewTokensPos, so their
+        // positions can neither prove nor disprove adjacency: the shape match glues them.
+        return true;
+    }
+    // Source tokens carry trustworthy positions: require no gap, same as the parser's IsTokenAdjacent.
+    return !HasSourceColumnGap(tokens[pairBegin], tokens[pairBegin + 1]);
+#endif
 }
 }

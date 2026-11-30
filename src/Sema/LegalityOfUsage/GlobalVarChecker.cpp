@@ -86,12 +86,12 @@ Ptr<Decl> GetTargetIfShouldCollect(const Expr& expr)
     // Get real used target. eg: if target is property, get real used getter or setter which is decided by expr.
     target = GetUsedMemberDecl(*target, !expr.TestAttr(Attribute::LEFT_VALUE));
     // The target only need be collected when it is funcDecl.
-    return target->astKind == ASTKind::FUNC_DECL ? target : nullptr;
+    return target && target->astKind == ASTKind::FUNC_DECL ? target : nullptr;
 }
 
 inline bool CanBeIgnored(const Decl& decl)
 {
-    return decl.TestAnyAttr(Attribute::UNSAFE, Attribute::IMPORTED, Attribute::FOREIGN);
+    return decl.TestAttr(Attribute::UNSAFE) || decl.TestAttr(Attribute::IMPORTED) || IsExternalForeign(decl);
 }
 
 bool IsInSameFile(const Node& n1, const Node& n2)
@@ -506,7 +506,8 @@ void GlobalVarChecker::CollectVarUsageBFSImpl(const Node& node, std::queue<Ptr<c
 void GlobalVarChecker::CollectInRefExpr(const RefExpr& re)
 {
     if (re.ref.target == nullptr || re.ref.target->astKind == ASTKind::GENERIC_PARAM_DECL || re.isThis ||
-        re.ref.target->TestAnyAttr(Attribute::IMPORTED, Attribute::FOREIGN, Attribute::ENUM_CONSTRUCTOR)) {
+        re.ref.target->TestAttr(Attribute::IMPORTED) || IsExternalForeign(*re.ref.target) ||
+        re.ref.target->TestAttr(Attribute::ENUM_CONSTRUCTOR)) {
         return;
     }
     // If referring a global or static variable, add it in the graph.

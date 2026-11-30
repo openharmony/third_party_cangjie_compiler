@@ -32,7 +32,7 @@ void CreatePrintStackTraceCall(IRBuilder2& irBuilder, llvm::Value* exceptionValu
     auto printStackTraceFuncNode = cgCtx.GetCGPkgContext().FindCHIRGlobalValue(printStackTraceFuncName);
     auto printStackTraceFuncType = static_cast<CHIR::FuncType*>(printStackTraceFuncNode->GetType());
     // For now:
-    auto exceptionTi = irBuilder.GetTypeInfoFromObject(exceptionValue);
+    auto exceptionTi = irBuilder.GetTypeInfoFromObject(exceptionValue, true);
     // Get the func ptr of `printStackTrace`
     // `printStackTrace` is the 3rd virtual method defined in `class Error`
     auto idxOfError = irBuilder.getInt64(1U);
@@ -223,6 +223,10 @@ llvm::Function* GenerateEntryFunction(CGModule& cgMod, llvm::Function& userMain)
         auto globalInitFunc = cgMod.GetOrInsertCGFunction(cgMod.GetCGContext().GetCHIRPackage().GetPackageInitFunc());
         CJC_ASSERT(globalInitFunc && "Global init function should exist.");
         (void)irBuilder.CreateCallOrInvoke(globalInitFunc->GetRawFunction(), {});
+
+        // --cj-pct: mark the binary as instrumented for stdx.unittest.
+        // No-op without the flag.
+        irBuilder.EmitPCTMarkInstrumented();
 
         // Create user.main function call
         std::vector<llvm::Value*> userMainArgs{};
@@ -554,7 +558,8 @@ void ReplaceFunction(CGModule& cgMod)
         auto thisParamTypeInfo = irBuilder.CreateTypeInfo(thisCHIRType);
         auto size32 = irBuilder.GetLayoutSize_32(*thisCHIRType);
         auto size64 = irBuilder.CreateSExt(size32, irBuilder.getInt64Ty());
-        auto thisParamWithTI = irBuilder.CallIntrinsicAllocaGeneric({thisParamTypeInfo, size32});
+        auto thisParamWithTI =
+            irBuilder.CallIntrinsicAllocaGeneric({thisParamTypeInfo, size32}, thisCHIRType->IsLocalRegion());
         argsVal[thisParamOffset] = thisParamWithTI;
         /// step3: store `this` without TypeInfo to the memory allocated by step2
         auto payloadPtr = irBuilder.GetPayloadFromObject(thisParamWithTI);

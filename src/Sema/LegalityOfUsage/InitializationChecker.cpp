@@ -178,7 +178,9 @@ inline bool NotAssignableVariable(const VarDecl& vd, bool inInitFunction)
 
 inline bool CanSkipInitCheck(const Node& node)
 {
-    return node.TestAnyAttr(Attribute::IMPORTED, Attribute::FOREIGN, Attribute::ENUM_CONSTRUCTOR);
+    auto decl = DynamicCast<const Decl*>(&node);
+    return node.TestAttr(Attribute::IMPORTED) || (decl && IsExternalForeign(*decl)) ||
+        node.TestAttr(Attribute::ENUM_CONSTRUCTOR);
 }
 
 // Check whether member variable is used in member function/property except constructor.
@@ -293,14 +295,15 @@ void UpdateContextVariables(
 
 bool MayBeStructTy(const VarDecl& target)
 {
-    if (!Ty::IsTyCorrect(target.GetTy())) {
+    if (!target.GetTy().IsCorrect()) {
         return false;
     }
+    // A dynamic update e.f = v on a value e of type Extern<T> does not modify e.
     if (target.GetTy()->IsStruct()) {
-        return true;
+        return !target.GetTy()->IsCoreExternType();
     }
     if (target.GetTy()->IsGeneric()) {
-        auto gTy = RawStaticCast<GenericsTy*>(target.GetTy());
+        auto gTy = RawStaticCast<GenericsTy*>(target.DataTy());
         for (auto& ub : std::as_const(gTy->upperBounds)) {
             // The upper bounds of GenericsTy can only be Classes or Interfaces.
             CJC_ASSERT(ub->IsClassLike());
@@ -602,7 +605,7 @@ void InitializationChecker::CheckInitInClassDecl(const ClassDecl& cd)
 void InitializationChecker::CheckInitInExtendDecl(const ExtendDecl& ed)
 {
     CJC_NULLPTR_CHECK(ed.extendedType);
-    if (!Ty::IsTyCorrect(ed.extendedType->GetTy())) {
+    if (!ed.extendedType->GetTy().IsCorrect()) {
         return;
     }
     // Get the not declared-initialized member variables.
@@ -706,7 +709,7 @@ void InitializationChecker::CheckLetFlag(const Expr& ae, const Expr& expr)
             break;
         case ASTKind::SUBSCRIPT_EXPR: {
             auto& se = StaticCast<SubscriptExpr>(expr);
-            if (!se.baseExpr || !Is<VArrayTy>(se.baseExpr->GetTy())) {
+            if (!se.baseExpr || !Is<VArrayTy>(*se.baseExpr->DataTy())) {
                 return;
             }
             // Multi-level VArray nested assignment expressions cannot be modified. Because the return value of
@@ -1112,6 +1115,8 @@ bool InitializationChecker::CheckInitInExpr(Ptr<Node> node)
             return CheckInitInExpr(StaticCast<IsExpr>(node)->leftExpr.get());
         case ASTKind::AS_EXPR:
             return CheckInitInExpr(StaticCast<AsExpr>(node)->leftExpr.get());
+        case ASTKind::EXCLAVE_EXPR:
+            return CheckInitInExpr(StaticCast<ExclaveExpr>(node)->body.get());
         default:
             return true;
     }
@@ -1623,7 +1628,7 @@ void InitializationChecker::CheckInitInConstructors(FuncDecl& fd, const std::vec
         return; // If the function is broken, we can quit now.
     }
     if (fd.constructorCall == ConstructorCall::OTHER_INIT ||
-        (fd.funcBody->parentClassLike && fd.funcBody->parentClassLike->TestAttr(Attribute::FOREIGN))) {
+        (fd.funcBody->parentClassLike && IsExternalForeign(*fd.funcBody->parentClassLike))) {
         for (auto decl : unInitNonFuncDecls) {
             decl->EnableAttr(Attribute::INITIALIZED);
         }

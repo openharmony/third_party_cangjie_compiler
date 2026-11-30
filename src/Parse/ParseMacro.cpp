@@ -200,7 +200,7 @@ OwnedPtr<MacroDecl> ParserImpl::ParseMacroDecl(
     }
     ret->EnableAttr(Attribute::MACRO_FUNC);
     ret->identifier = ExpectIdentifierWithPos(*ret);
-    if (IsBuiltinAnnotation(moduleName, ret->identifier) ||
+    if (IsBuiltinAnnotation(moduleName, ret->identifier, arktsAnnotationNamesEnabled) ||
         IsBuiltinMacro(ret->identifier)) {
         auto builtinKind = IsBuiltinMacro(ret->identifier) ? "macro" : "annotation";
         ParseDiagnoseRefactor(DiagKindRefactor::parse_macro_define_conflicted_with_builtin, MakeRange(ret->identifier),
@@ -231,6 +231,11 @@ OwnedPtr<MacroDecl> ParserImpl::ParseMacroDecl(
 
 void ParserImpl::CheckMacroParamType(AST::Type& type, bool isReturnTy)
 {
+    if (type.modal.ToModalInfo().local != Mode::NOT) {
+        DiagUnexpectedModal(MakeRange(type.modal.LocalBegin(), type.modal.LocalEnd()));
+        chainedAST.back()->EnableAttr(Attribute::HAS_BROKEN);
+        return;
+    }
     if (auto ref = AST::As<ASTKind::REF_TYPE>(&type); ref && ref->ref.identifier == "Tokens") {
         return;
     }
@@ -303,6 +308,10 @@ OwnedPtr<AST::FuncParamList> ParserImpl::ParseMacroParameterList()
                 chainedAST.back()->EnableAttr(Attribute::HAS_BROKEN);
             }
         }
+    }
+    if (paramList->thisParam) {
+        DiagThisParamNotAllowed(*paramList->thisParam);
+        chainedAST.back()->EnableAttr(Attribute::IS_BROKEN);
     }
     return paramList;
 }

@@ -195,9 +195,12 @@ llvm::Value* HandleCastToGenericExpr(IRBuilder2& irBuilder, const CHIR::Expressi
         return cgVal.GetRawValue();
     }
     auto srcCHIRType = castToGenericExpr.GetSourceType();
+    auto srcPointeeTy = DeRef(*srcCHIRType);
     // 1. Allocate memory for boxing srcValue.
-    llvm::Value* temp = irBuilder.CallClassIntrinsicAlloc(*DeRef(*srcCHIRType));
-    // 2. store srcValue to temp
+    llvm::Value* temp = irBuilder.CallClassIntrinsicAlloc(*srcPointeeTy, srcPointeeTy->IsLocalRegion());
+    // 2. store srcValue to temp. The cast result's region follows the source pointee's
+    // modal, so its payload slots need the modal-aware barrier (mirrors HandleBoxExpr).
+    auto payloadWriteKind = srcPointeeTy->IsLocalRegion() ? ModalWriteKind::MAYBE_LOCAL : ModalWriteKind::NONE;
     auto payloadPtr = irBuilder.GetPayloadFromObject(temp);
 
     auto addr = irBuilder.CreateBitCast(payloadPtr,
@@ -206,7 +209,7 @@ llvm::Value* HandleCastToGenericExpr(IRBuilder2& irBuilder, const CHIR::Expressi
     auto addrType = CGType::GetOrCreate(cgMod,
         srcCHIRType->IsRef() ? srcCHIRType : CGType::GetRefTypeOf(cgMod.GetCGContext().GetCHIRBuilder(), *srcCHIRType),
         CGType::TypeExtraInfo(1U));
-    (void)irBuilder.CreateStore(cgVal, CGValue(addr, addrType));
+    (void)irBuilder.CreateStore(cgVal, CGValue(addr, addrType), nullptr, payloadWriteKind);
     return temp;
 }
 
@@ -228,9 +231,16 @@ llvm::Value* HandleBoxExpr(IRBuilder2& irBuilder, const CHIR::Expression& chirEx
         return cgVal.GetRawValue();
     }
 
+    // The CHIR type system decides which region the box lives in: the box result type carries
+    // the modal of the destination.
+    auto boxResultType = boxExpr.GetTargetType()->StripAllRefs();
+    CJC_NULLPTR_CHECK(boxResultType);
+    bool boxInLocalRegion = boxResultType->IsLocalRegion();
+    auto boxPayloadWriteKind = boxInLocalRegion ? ModalWriteKind::MAYBE_LOCAL : ModalWriteKind::NONE;
+
     if (srcCGType->GetSize()) {
         // 1. Allocate memory for boxing srcValue.
-        llvm::Value* temp = irBuilder.CallClassIntrinsicAlloc(*DeRef(*srcCHIRType));
+        llvm::Value* temp = irBuilder.CallClassIntrinsicAlloc(*DeRef(*srcCHIRType), boxInLocalRegion);
         // 2. store srcValue to temp
         auto payloadPtr = irBuilder.GetPayloadFromObject(temp);
         auto addr = irBuilder.CreateBitCast(payloadPtr,
@@ -240,10 +250,10 @@ llvm::Value* HandleBoxExpr(IRBuilder2& irBuilder, const CHIR::Expression& chirEx
             srcCHIRType->IsRef() ? srcCHIRType
                                  : CGType::GetRefTypeOf(cgMod.GetCGContext().GetCHIRBuilder(), *srcCHIRType),
             CGType::TypeExtraInfo(1U));
-        (void)irBuilder.CreateStore(cgVal, CGValue(addr, addrType));
+        (void)irBuilder.CreateStore(cgVal, CGValue(addr, addrType), nullptr, boxPayloadWriteKind);
         return temp;
     } else if (IsThisArgOfStructMethod(*srcObject)) {
-        auto tmp = irBuilder.CallClassIntrinsicAlloc(*DeRef(*srcCHIRType));
+        auto tmp = irBuilder.CallClassIntrinsicAlloc(*DeRef(*srcCHIRType), boxInLocalRegion);
         auto payloadPtr = irBuilder.GetPayloadFromObject(tmp);
         auto size = irBuilder.GetLayoutSize_32(*DeRef(*srcCHIRType));
         llvm::Value* srcValue = cgVal.GetRawValue();
@@ -257,7 +267,8 @@ llvm::Value* HandleBoxExpr(IRBuilder2& irBuilder, const CHIR::Expression& chirEx
         // - we are in the scope of a struct instance method(without "$withTI" postfix),
         //   the "struct" mentioned above is the `this` parameter of the method.
         if (IsTypeContainsRef(srcCGType->GetLLVMType())) {
-            irBuilder.CallGCWriteAgg(srcCGType->GetLayoutType(), {tmp, payloadPtr, srcValue, size});
+            irBuilder.CallGCWriteAgg(
+                srcCGType->GetLayoutType(), {tmp, payloadPtr, srcValue, size}, boxPayloadWriteKind);
         } else {
             irBuilder.CreateMemCpy(payloadPtr, llvm::MaybeAlign(), srcValue, llvm::MaybeAlign(), size);
         }
@@ -334,7 +345,8 @@ llvm::Value* HandleCastToConcreteExpr(IRBuilder2& irBuilder, const CHIR::Express
             irBuilder.SetInsertPoint(handleNonRefBB);
             auto sizeOfSrc = irBuilder.GetSizeFromTypeInfo(srcTi);
             // 1. Allocate memory for boxing srcValue.
-            llvm::Value* temp = irBuilder.CallIntrinsicAllocaGeneric({srcTi, sizeOfSrc});
+            llvm::Value* temp =
+                irBuilder.CallIntrinsicAllocaGeneric({srcTi, sizeOfSrc}, targetCHIRType->IsLocalRegion());
             // 2. store srcValue to temp
             auto basePtrOfSrc = cgMod.GetCGContext().GetBasePtrOf(cgVal.GetRawValue());
             std::vector<llvm::Value*> copyGenericParams{temp, basePtrOfSrc, cgVal.GetRawValue(), sizeOfSrc};
@@ -387,7 +399,8 @@ llvm::Value* HandleGetRTTI(IRBuilder2& irBuilder, const CHIR::Expression& chirEx
 {
     auto& cgMod = irBuilder.GetCGModule();
     auto& expr = StaticCast<const CHIR::GetRTTI&>(chirExpr);
-    auto value = irBuilder.GetTypeInfoFromObject(**(cgMod | expr.GetOperand()));
+    auto value = irBuilder.GetTypeInfoFromObject(**(cgMod | expr.GetOperand()),
+        DeRef(*expr.GetOperand()->GetType())->IsLocalRegion());
     return irBuilder.CreateBitCast(value, CGType::GetOrCreateTypeInfoPtrType(cgMod.GetLLVMContext()));
 }
 
@@ -397,6 +410,25 @@ llvm::Value* HandleGetRTTIStatic(IRBuilder2& irBuilder, const CHIR::Expression& 
     auto& expr = StaticCast<const CHIR::GetRTTIStatic&>(chirExpr);
     auto value = irBuilder.CreateTypeInfo(*expr.GetRTTIType());
     return irBuilder.CreateBitCast(value, CGType::GetOrCreateTypeInfoPtrType(cgMod.GetLLVMContext()));
+}
+
+llvm::Value* HandleStartRegion(IRBuilder2& irBuilder, [[maybe_unused]] const CHIR::Expression& chirExpr)
+{
+    irBuilder.CallIntrinsicFunction(
+        llvm::Type::getVoidTy(irBuilder.GetLLVMContext()), "CJ_MCC_StartLocalRegion", {});
+    return nullptr;
+}
+
+llvm::Value* HandleEndRegion(IRBuilder2& irBuilder, [[maybe_unused]] const CHIR::Expression& chirExpr)
+{
+    auto call = irBuilder.CallIntrinsicFunction(
+        llvm::Type::getVoidTy(irBuilder.GetLLVMContext()), "CJ_MCC_EndLocalRegion", {});
+    // The local-region stub obtains the region owner from the caller's frame pointer. A tail call would tear down
+    // the current frame before entering the stub and make it close the caller's region instead.
+    if (auto callInst = llvm::dyn_cast<llvm::CallInst>(call)) {
+        callInst->setTailCallKind(llvm::CallInst::TCK_NoTail);
+    }
+    return nullptr;
 }
 } // namespace
 
@@ -424,6 +456,8 @@ llvm::Value* HandleOthersExpression(IRBuilder2& irBuilder, const CHIR::Expressio
             {CHIR::ExprKind::UNBOX_TO_REF, HandleUnBoxToRefExpr},
             {CHIR::ExprKind::GET_RTTI, HandleGetRTTI},
             {CHIR::ExprKind::GET_RTTI_STATIC, HandleGetRTTIStatic},
+            {CHIR::ExprKind::START_REGION, HandleStartRegion},
+            {CHIR::ExprKind::END_REGION, HandleEndRegion},
     };
     if (auto found = handleExprMap.find(chirExpr.GetExprKind()); found != handleExprMap.end()) {
         irBuilder.EmitLocation(CHIRExprWrapper(chirExpr));

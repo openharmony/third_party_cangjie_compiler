@@ -261,6 +261,7 @@ private:
 
     void CollectDeclToList(AST::Decl& decl, std::vector<Ptr<const AST::Decl>>& astNodes);
     void CollectFuncDeclToList(AST::FuncDecl& func, std::vector<Ptr<const AST::Decl>>& list);
+    void CollectDesugarParamFuncs(AST::FuncDecl& func, std::vector<Ptr<const AST::Decl>>& list);
     void CollectDesugarDecl(AST::Decl& decl);
 
     void CollectInstantiatedDecls(const AST::Decl& decl);
@@ -333,7 +334,7 @@ private:
             return nullptr;
         }
         std::string key = GLOBAL_VALUE_PREFIX + decl.mangledName;
-        if (decl.TestAttr(AST::Attribute::FOREIGN) && decl.IsFunc()) {
+        if (AST::IsExternalForeign(decl) && decl.IsFunc()) {
             key = decl.rawMangleName;
         }
         T* res = nullptr;

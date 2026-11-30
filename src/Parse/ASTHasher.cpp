@@ -222,6 +222,13 @@ struct ASTHasherImpl {
         }
     }
 
+    template <int whatTypeToHash = 0> void CombineHash(const ASTModalInfo& modal)
+    {
+        CombineHash<whatTypeToHash>(modal.AtBegin());
+        CombineHash<whatTypeToHash>(modal.LocalBegin());
+        CombineHash<whatTypeToHash>(static_cast<uint8_t>(modal.Local()));
+    }
+
     template <int whatTypeToHash, typename Arg> inline void SuperHash(const Arg& input)
     {
         if constexpr ((whatTypeToHash == ONLY_POSITION && std::is_same<Arg, Position>::value) ||
@@ -453,6 +460,7 @@ struct ASTHasherImpl {
     {
         HashExpr<whatTypeToHash>(ce);
         SUPERHash<whatTypeToHash>(ce.baseFunc, ce.args);
+        CombineHash<whatTypeToHash>(ce.modal);
     }
     template <int whatTypeToHash> void HashDoWhileExpr(const DoWhileExpr& dwe)
     {
@@ -497,7 +505,7 @@ struct ASTHasherImpl {
         if (auto maTarget = ma.target) {
             SUPERHash<whatTypeToHash>(maTarget->rawMangleName);
             CJC_ASSERT(maTarget->GetTy());
-            SUPERHash<whatTypeToHash>(maTarget->GetTy()->String());
+            SUPERHash<whatTypeToHash>(maTarget->GetTy().String());
         }
     }
     template <int whatTypeToHash> void HashTypeConvExpr(const TypeConvExpr& ntc)
@@ -534,7 +542,7 @@ struct ASTHasherImpl {
         if (auto refTarget = re.ref.target) {
             SUPERHash<whatTypeToHash>(refTarget->rawMangleName);
             CJC_ASSERT(refTarget->GetTy());
-            SUPERHash<whatTypeToHash>(refTarget->GetTy()->String());
+            SUPERHash<whatTypeToHash>(refTarget->GetTy().String());
         }
     }
     template <int whatTypeToHash> void HashReturnExpr(const ReturnExpr& re)
@@ -681,7 +689,7 @@ struct ASTHasherImpl {
     template <int whatTypeToHash> void HashPrimitiveType(const PrimitiveType& pt)
     {
         HashType<whatTypeToHash>(pt);
-        SUPERHash<whatTypeToHash>(static_cast<int64_t>(pt.kind));
+        SUPERHash<whatTypeToHash>(static_cast<int64_t>(pt.kind), pt.modal);
     }
     template <int whatTypeToHash> void HashQualifiedType(const QualifiedType& qt)
     {
@@ -690,7 +698,7 @@ struct ASTHasherImpl {
         if (auto refTarget = qt.target) {
             SUPERHash<whatTypeToHash>(refTarget->rawMangleName);
             CJC_ASSERT(refTarget->GetTy());
-            SUPERHash<whatTypeToHash>(refTarget->GetTy()->String());
+            SUPERHash<whatTypeToHash>(refTarget->GetTy().String());
         }
     }
 
@@ -701,7 +709,7 @@ struct ASTHasherImpl {
         if (auto refTarget = rt.ref.target) {
             SUPERHash<whatTypeToHash>(refTarget->rawMangleName);
             CJC_ASSERT(refTarget->GetTy());
-            SUPERHash<whatTypeToHash>(refTarget->GetTy()->String());
+            SUPERHash<whatTypeToHash>(refTarget->GetTy().String());
         }
     }
 
@@ -730,7 +738,7 @@ struct ASTHasherImpl {
     }
     template <int whatTypeToHash> void HashType(const Type& type)
     {
-        SUPERHash<whatTypeToHash>(type.typeParameterName);
+        SUPERHash<whatTypeToHash>(type.typeParameterName, type.modal);
     }
 
     template <int whatTypeToHash> void HashThisType(const ThisType& tt)
@@ -750,7 +758,7 @@ struct ASTHasherImpl {
     template <int whatTypeToHash> void HashPrimitiveTypeExpr(const PrimitiveTypeExpr& pte)
     {
         HashExpr<whatTypeToHash>(pte);
-        SUPERHash<whatTypeToHash>(static_cast<int64_t>(pte.typeKind));
+        SUPERHash<whatTypeToHash>(static_cast<int64_t>(pte.typeKind), pte.modal);
     }
     template <int whatTypeToHash> void HashInterpolationExpr(const InterpolationExpr& ie)
     {
@@ -778,6 +786,18 @@ struct ASTHasherImpl {
     {
         HashExpr<whatTypeToHash>(expr);
         SUPERHash<whatTypeToHash>(expr.GetArg(), expr.GetLambda1(), expr.GetLambda2());
+    }
+
+    template <int whatTypeToHash> void HashExclaveExpr(const ExclaveExpr& expr)
+    {
+        HashExpr<whatTypeToHash>(expr);
+        SUPERHash<whatTypeToHash>(expr.exclavePos, expr.body);
+    }
+
+    template <int whatTypeToHash> void HashThisParam(const ThisParam& tp)
+    {
+        HashNode<whatTypeToHash>(tp);
+        SUPERHash<whatTypeToHash>(tp.thisPos, tp.modal, tp.commaPos);
     }
 
     template <int whatTypeToHash> hash_type Hash(Ptr<const AST::Node> node)
@@ -822,7 +842,18 @@ struct ASTHasherImpl {
             case AnnotationKind::ANNOTATION:
             case AnnotationKind::CUSTOM:
             case AnnotationKind::FROZEN:
+            case AnnotationKind::ARKTS:
+            case AnnotationKind::ARKTS_REST_PARAM:
+            case AnnotationKind::ARKTS_WRITE_ONLY:
+            case AnnotationKind::ARKTS_RAW_VALUE:
+                // Entry registration, rest-parameter placement, the write-only
+                // contract and the enum value mapping change generated bodies,
+                // not the original Cangjie signature.
                 return false;
+            case AnnotationKind::ARKTS_HAS_THIS:
+                // The ThisT argument is part of the declaration's type
+                // contract, so it is part of the signature.
+                return true;
             default:
                 CJC_ASSERT(false);
                 return false;
@@ -839,6 +870,11 @@ struct ASTHasherImpl {
             case AnnotationKind::CUSTOM:
             case AnnotationKind::DEPRECATED:
             case AnnotationKind::FROZEN:
+            case AnnotationKind::ARKTS:
+            case AnnotationKind::ARKTS_REST_PARAM:
+            case AnnotationKind::ARKTS_WRITE_ONLY:
+            case AnnotationKind::ARKTS_RAW_VALUE:
+            case AnnotationKind::ARKTS_HAS_THIS:
                 return true;
             case AnnotationKind::C:
             case AnnotationKind::CALLING_CONV:
@@ -1010,6 +1046,22 @@ struct ASTHasherImpl {
         HashSpecificModifiers(decl, {TokenKind::OPEN, TokenKind::ABSTRACT});
     }
 
+    // Parameter annotations are not part of the mangled name, so a change in
+    // them never reaches the signature hash; hash the ones that affect the
+    // generated body here instead, keeping their association with the
+    // parameter they annotate.
+    void HashBodyParamAnnotations(const std::vector<OwnedPtr<Annotation>>& annos)
+    {
+        std::vector<std::reference_wrapper<Annotation>> cons;
+        cons.reserve(annos.size());
+        for (auto& anno : annos) {
+            if (IsConsideredInBodyHash(*anno)) {
+                cons.push_back(std::ref(*anno));
+            }
+        }
+        HashAnnotationsNoOrder(cons);
+    }
+
     // hash funcbody of a funclet (func/main/primary ctor/macro/lambda decl)
     void HashBodyOfFuncLike(const FuncBody& funcBody, const std::pair<bool, bool>& srcInfo)
     {
@@ -1019,6 +1071,7 @@ struct ASTHasherImpl {
             if (!param->isNamedParam && !param->hasLetOrVar) {
                 CombineHash(param->identifier.Val());
             }
+            HashBodyParamAnnotations(param->annotations);
             if (srcInfo.first || srcInfo.second) {
                 (void)CombineTwoHashes(Hash<ALL>(param->assignment.get()));
             } else {
@@ -1219,7 +1272,7 @@ ASTHasher::hash_type ASTHasher::SrcUseHash(const AST::Decl& decl)
     ASTHasherImpl a{};
     a.HashSpecificModifiers(decl,
         {TokenKind::OPEN, TokenKind::ABSTRACT, TokenKind::SEALED, TokenKind::MUT, TokenKind::STATIC, TokenKind::CONST,
-            TokenKind::FOREIGN});
+            TokenKind::FOREIGN, TokenKind::DEMODE});
     a.SrcUseHashAnnotations(decl.annotations);
     // FuncParam is for member param in primary ctor.
     if (decl.astKind == ASTKind::VAR_DECL || decl.astKind == ASTKind::FUNC_PARAM) {
@@ -1241,7 +1294,7 @@ ASTHasher::hash_type ASTHasher::HashMemberAPIs(std::vector<Ptr<const Decl>>&& me
     for (auto memberAPI : memberAPIs) {
         hasher.HashMemberSignature(*memberAPI);
         hasher.HashSpecificModifiers(*memberAPI, {TokenKind::PUBLIC, TokenKind::PROTECTED, TokenKind::PRIVATE,
-            TokenKind::INTERNAL, TokenKind::MUT, TokenKind::STATIC});
+            TokenKind::INTERNAL, TokenKind::MUT, TokenKind::STATIC, TokenKind::DEMODE});
     }
     return hasher.value;
 }
@@ -1303,7 +1356,7 @@ static Ptr<FuncBody> GetFuncBody(const Decl& decl)
 ASTHasher::hash_type ASTHasher::BodyHash(const Decl& decl, const std::pair<bool, bool>& srcInfo, bool hashAnnos)
 {
     ASTHasherImpl a{};
-    a.HashSpecificModifiers(decl, {TokenKind::OVERRIDE, TokenKind::REDEF, TokenKind::UNSAFE});
+    a.HashSpecificModifiers(decl, {TokenKind::OVERRIDE, TokenKind::REDEF, TokenKind::UNSAFE, TokenKind::EXCLAVE});
     if (hashAnnos) {
         a.BodyHashAnnotations(decl.annotations);
     }
@@ -1372,7 +1425,7 @@ ASTHasher::hash_type ASTHasher::BodyHash(const Decl& decl, const std::pair<bool,
         for (auto visibleAPI : visibleAPIs) {
             a.HashMemberSignature(*visibleAPI);
             a.HashSpecificModifiers(*visibleAPI, {TokenKind::PUBLIC, TokenKind::PROTECTED, TokenKind::INTERNAL,
-                TokenKind::PRIVATE, TokenKind::MUT, TokenKind::STATIC});
+                TokenKind::PRIVATE, TokenKind::MUT, TokenKind::STATIC, TokenKind::DEMODE});
         }
     }
 

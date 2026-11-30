@@ -13,7 +13,7 @@
  */
 
 #include "cangjie/AST/Cache.h"
-#include "cangjie/Utils/Casting.h"
+#include "cangjie/AST/ASTCasting.h"
 
 using namespace Cangjie;
 using namespace AST;
@@ -43,7 +43,7 @@ void RestoreTargets(Node& node, const TargetCache& targets)
     }
     node.SetTarget(targets.first);
     if (auto ma = DynamicCast<const MemberAccess*>(&node);
-           ma && ma->baseExpr && ma->baseExpr->IsReferenceExpr()) {
+           targets.first && ma && ma->baseExpr && ma->baseExpr->IsReferenceExpr()) {
         ma->baseExpr->SetTarget(targets.second);
     }
 }

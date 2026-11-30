@@ -21,6 +21,7 @@
 #include "cangjie/AST/Walker.h"
 #include "cangjie/Modules/ASTSerialization.h"
 #include "cangjie/Modules/ModulesUtils.h"
+#include "cangjie/Utils/CheckUtils.h"
 #include "cangjie/Utils/ProfileRecorder.h"
 
 using namespace Cangjie;
@@ -81,6 +82,16 @@ CjoManagerImpl::CjoManagerImpl(const CjoManager::Config& config)
       importSrcCode(config.importSrcCode),
       canInline(CanInline(config.globalOptions))
 {
+}
+
+std::pair<uint8_t, uint8_t> CjoManager::GetPackageCjoVersion(const std::string& fullPackageName) const
+{
+    auto info = impl->GetPackageInfo(fullPackageName);
+    if (info == nullptr || info->loader == nullptr) {
+        return {0, 0};
+    }
+    auto version = info->loader->GetCjoVersion();
+    return {version.major, version.minor};
 }
 
 Ptr<CjoManagerImpl::PackageInfo> CjoManagerImpl::GetPackageInfo(const std::string& fullPackageName) const
@@ -236,14 +247,16 @@ const OrderedDeclSet& CjoManager::GetPackageMembersByName(
     return EMPTY_DECLS;
 }
 
-Ptr<Decl> CjoManager::GetImplicitPackageMembersByName(const std::string& fullPackageName, const std::string& name) const
+const OrderedDeclSet& CjoManager::GetImplicitPackageMembersByName(
+    const std::string& fullPackageName, const std::string& name) const
 {
+    const static OrderedDeclSet EMPTY_DECLS;
     auto info = impl->GetPackageInfo(fullPackageName);
     if (!info) {
-        return nullptr;
+        return EMPTY_DECLS;
     }
     auto found = info->implicitDeclMap.find(name);
-    return found == info->implicitDeclMap.end() ? nullptr : found->second;
+    return found == info->implicitDeclMap.end() ? EMPTY_DECLS : found->second;
 }
 
 bool CjoManager::LoadPackageHeader(const std::string& fullPackageName, const std::string& cjoPath) const
@@ -340,6 +353,7 @@ void CjoManager::LoadPackageDeclsOnDemand(const std::vector<Ptr<Package>>& packa
     }
 
     std::vector<Ptr<ASTLoader>> loaders;
+    std::vector<Ptr<Package>> loadedPackages;
     loaders.reserve(q.size());
     // Load common part cjo
     for (auto pkg : packages) {
@@ -348,6 +362,9 @@ void CjoManager::LoadPackageDeclsOnDemand(const std::vector<Ptr<Package>>& packa
             for (Ptr<ASTLoader> commonLoader : GetCommonPartCjos(expectedPackageName)) {
                 commonLoader->LoadPackageDecls();
                 loaders.emplace_back(commonLoader);
+                if (!Utils::In(loadedPackages, [pkg](Ptr<Package> loaded) { return loaded == pkg; })) {
+                    loadedPackages.push_back(pkg);
+                }
             }
         }
     }
@@ -365,6 +382,7 @@ void CjoManager::LoadPackageDeclsOnDemand(const std::vector<Ptr<Package>>& packa
         }
         loaders.emplace_back(cur->loader);
         cur->loader->LoadPackageDecls();
+        loadedPackages.push_back(cur->pkg.get());
         bool isCurMacro = cur->pkg->isMacroPackage;
         const auto& deps = cur->loader->GetDependentPackageNames();
         for (const auto& pkg : deps) {
@@ -387,14 +405,17 @@ void CjoManager::LoadPackageDeclsOnDemand(const std::vector<Ptr<Package>>& packa
         // It must be done after all type references are loaded.
         impl->SubstituteImportedTypeAliasTy(packages);
     }
+    impl->SetImportedCopyTypes(loadedPackages);
 }
 
 void CjoManager::LoadAllDeclsAndRefs() const
 {
+    std::vector<Ptr<Package>> packages;
     // 'packageNameMap' also contains source package, we only need to load for imported package.
     for (auto& p : impl->GetPackageNameMap()) {
         auto& pkgInfo = p.second;
         CJC_NULLPTR_CHECK(pkgInfo);
+        packages.push_back(pkgInfo->pkg.get());
         if (pkgInfo->loader) {
             pkgInfo->loader->LoadPackageDecls();
         }
@@ -402,6 +423,51 @@ void CjoManager::LoadAllDeclsAndRefs() const
     for (auto& p : impl->GetPackageNameMap()) {
         if (p.second->loader) {
             p.second->loader->LoadRefs();
+        }
+    }
+    impl->SetImportedCopyTypes(packages);
+}
+
+// Mark imported Copyable structs without changing AST traversal IDs used by clients such as cjcompat.
+void CjoManagerImpl::SetImportedCopyTypes(const std::vector<Ptr<Package>>& packages)
+{
+    auto markCopyType = [this](Ptr<Decl> node) {
+        auto decl = DynamicCast<InheritableDecl>(node);
+        auto structDecl = DynamicCast<StructDecl>(node);
+        if (auto extend = DynamicCast<ExtendDecl>(node); extend && extend->extendedType) {
+            auto extendedTy = typeManager.SubstituteTypeAliasInTy(extend->extendedType->GetTy());
+            if (extendedTy.IsCorrect()) {
+                structDecl = DynamicCast<StructDecl>(Ty::GetDeclOfTy(extendedTy.Ty()));
+            }
+        }
+        if (!structDecl) {
+            return;
+        }
+        for (auto& inherited : decl->inheritedTypes) {
+            auto superTy = typeManager.SubstituteTypeAliasInTy(inherited->GetTy());
+            if (superTy.IsCorrect() && typeManager.IsCopyInterfaceTy(superTy.Ty())) {
+                structDecl->SetIsCopyType();
+                break;
+            }
+        }
+    };
+    for (auto pkg : packages) {
+        bool isImported = pkg->TestAttr(Attribute::IMPORTED);
+        for (auto& file : pkg->files) {
+            if (!isImported && !file->TestAttr(Attribute::FROM_COMMON_PART)) {
+                continue;
+            }
+            for (auto& decl : file->decls) {
+                markCopyType(decl.get());
+            }
+            for (auto& decl : file->exportedInternalDecls) {
+                markCopyType(decl.get());
+            }
+        }
+        if (isImported) {
+            for (auto& decl : pkg->genericInstantiatedDecls) {
+                markCopyType(decl.get());
+            }
         }
     }
 }
@@ -412,15 +478,15 @@ void CjoManagerImpl::ReplaceTypeAliasInNode(Ptr<Node> node)
         if (node->astKind == ASTKind::TYPE_ALIAS_DECL) {
             return VisitAction::WALK_CHILDREN;
         }
-        if (!Ty::IsTyCorrect(node->GetTy()) || !node->GetTy()->HasAliasTy()) {
+        if (!node->GetTy().IsCorrect() || !node->GetTy()->HasAliasTy()) {
             return VisitAction::WALK_CHILDREN;
         }
-        Ptr<Ty> key = node->GetTy();
+        ModalTy key = node->GetTy();
         auto cacheIt = typeAliasCache.find(key);
         if (cacheIt != typeAliasCache.end()) {
             node->SetTy(cacheIt->second);
         } else {
-            node->SetTy(typeManager.SubstituteTypeAliasInTy(*key));
+            node->SetTy(typeManager.SubstituteTypeAliasInTy(key));
             typeAliasCache.emplace(key, node->GetTy());
         }
         return VisitAction::WALK_CHILDREN;
@@ -561,7 +627,7 @@ void CjoManager::AddPackageDeclMap(const std::string& fullPackageName, const std
         }
         for (auto& decl : file->exportedInternalDecls) {
             if (decl->TestAttr(Attribute::IMPLICIT_USED)) {
-                pkgInfo->implicitDeclMap.emplace(decl->identifier, decl.get());
+                pkgInfo->implicitDeclMap[decl->identifier].emplace(decl.get());
             }
         }
     }

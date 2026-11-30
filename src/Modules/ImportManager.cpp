@@ -14,7 +14,7 @@
 
 #include "cangjie/Modules/ImportManager.h"
 
-#include <fstream>
+#include <algorithm>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -27,11 +27,12 @@
 #include "cangjie/AST/Create.h"
 #include "cangjie/AST/Match.h"
 #include "cangjie/AST/Utils.h"
-#include "cangjie/AST/Walker.h"
 #include "cangjie/Basic/SourceManager.h"
+#include "cangjie/CHIR/Interpreter/BCHIR.h"
 #include "cangjie/Frontend/CompilerInstance.h"
 #include "cangjie/Modules/ASTSerialization.h"
 #include "cangjie/Modules/ModulesUtils.h"
+#include "cangjie/Utils/ConstantsUtils.h"
 #include "cangjie/Utils/ProfileRecorder.h"
 
 using namespace Cangjie;
@@ -67,6 +68,39 @@ void AddImplicitImportAll(File& file, const std::string& fullPackageName)
     file.imports.emplace_back(CreateImportSpec(fullPackageName, "*", "", fullPackageNameToPrefixPaths));
 }
 
+/**
+ * --cj-pct: implicitly import the PCT dispatch entry point from
+ * stdx.unittest.concurrent into every compiled file — single-symbol, not
+ * import-all, so the PCT vocabulary stays out of user scope and the flag
+ * compilation fails early if the cjo is not on --import-path. See
+ * ConstantsUtils.h for the link requirements.
+ */
+void AddImplicitPctImport(File& file)
+{
+    // Check whether the prefix paths are already cached.
+    static FullPackageNameToPrefixPaths fullPackageNameToPrefixPaths;
+    std::vector<std::string> curPrefixPaths{};
+    if (fullPackageNameToPrefixPaths.find(PCT_CONCURRENT_PACKAGE_NAME) != fullPackageNameToPrefixPaths.end()) {
+        curPrefixPaths = fullPackageNameToPrefixPaths.at(PCT_CONCURRENT_PACKAGE_NAME);
+    } else {
+        curPrefixPaths = Utils::SplitQualifiedName(PCT_CONCURRENT_PACKAGE_NAME);
+        fullPackageNameToPrefixPaths.insert({PCT_CONCURRENT_PACKAGE_NAME, curPrefixPaths});
+    }
+    // Check whether the import is already added.
+    for (auto it = file.imports.rbegin(); it != file.imports.rend(); ++it) {
+        auto& import = *it;
+        if (!import->TestAttr(Attribute::IMPLICIT_ADD)) {
+            continue;
+        }
+        if (import->content.prefixPaths == curPrefixPaths &&
+            import->content.identifier.Val() == "pctMarkInstrumented") {
+            return; // The import is already added not add again.
+        }
+    }
+    file.imports.emplace_back(
+        CreateImportSpec(PCT_CONCURRENT_PACKAGE_NAME, "pctMarkInstrumented", "", fullPackageNameToPrefixPaths));
+}
+
 void AddImplicitImports(Package& pkg, const GlobalOptions& opts)
 {
     for (auto& file : pkg.files) {
@@ -77,6 +111,9 @@ void AddImplicitImports(Package& pkg, const GlobalOptions& opts)
         if (opts.enableCompileTest) {
             AddImplicitImportAll(*file, "std.unittest");
             AddImplicitImportAll(*file, "std.unittest.testmacro");
+        }
+        if (opts.enableCjPct) {
+            AddImplicitPctImport(*file);
         }
         if (opts.compileTestsOnly && ImportManager::IsTestPackage(pkg.fullPackageName)) {
             AddImplicitImportAll(*file, ImportManager::GetMainPartPkgNameForTestPkg(pkg.fullPackageName));
@@ -143,17 +180,26 @@ std::string Jsonfy(const ImportSpec& import, bool exportCJO)
 
 std::string Jsonfy(const std::set<Ptr<ImportSpec>, CmpNodeByPos>& imports, bool exportCJO)
 {
-    if (imports.empty()) {
-        return "[]";
+    // The imports are held in a set ordered by (fileID, begin), and CmpNodeByPos
+    // only breaks remaining ties by comparing heap addresses. Emitting the set in
+    // that order therefore writes bytes that depend on the allocator whenever two
+    // positions tie, which is not reproducible. Serialize a canonical order derived
+    // from the rendered fragments instead. A sorted vector (not a set) preserves
+    // duplicates, which a set would silently drop.
+    std::vector<std::string> fragments;
+    fragments.reserve(imports.size());
+    for (const auto& import : imports) {
+        fragments.emplace_back(Jsonfy(*import, exportCJO));
     }
+    std::sort(fragments.begin(), fragments.end());
+
     std::ostringstream out;
     out << "[";
-    auto iter = imports.cbegin();
-    out << Jsonfy(**iter, exportCJO);
-    ++iter;
-    while (iter != imports.cend()) {
-        out << "," << Jsonfy(**iter, exportCJO);
-        ++iter;
+    for (size_t i = 0; i < fragments.size(); ++i) {
+        if (i != 0) {
+            out << ",";
+        }
+        out << fragments[i];
     }
     out << "]";
     return out.str();
@@ -295,7 +341,9 @@ Range GetPackageNameRange(const CjoManager& cjoManager, const ImportSpec& import
         : (cjoManager.IsImportPackage(import)
                   ? (im.prefixPoses.empty() ? MakeRange(im.identifier)
                                             : MakeRange(im.prefixPoses.front(), im.identifier.End()))
-                  : MakeRange(im.prefixPoses.front(), im.prefixPoses.back() + im.prefixPaths.back().size()));
+                  : (im.prefixPoses.empty() || im.prefixPaths.empty()
+                            ? MakeRange(im.identifier)
+                            : MakeRange(im.prefixPoses.front(), im.prefixPoses.back() + im.prefixPaths.back().size())));
 }
 } // namespace
 
@@ -614,6 +662,27 @@ void ImportManager::ResolveImports(const AST::Package& pkg)
     CheckRedefinition(pkg);
 }
 
+namespace {
+/**
+ * Returns true when the visibility check accepts the import. --cj-pct:
+ * flagged remapped imports are accepted (the compiler rewrite is the mirror's
+ * only approved entry path), re-exports never are — they would leak the
+ * internal mirror downstream without --cj-pct.
+ */
+bool IsPackageAccessible(const AST::Package& pkg, const AST::ImportSpec& import,
+    const std::string& fullPackageName, const AST::Package& package, Modules::PackageRelation relation)
+{
+    if (fullPackageName == PCT_SYNC_PACKAGE_NAME && import.isPctSyncRemapped && !import.IsReExport()) {
+        return true;
+    }
+    if (package.accessible == AccessLevel::PROTECTED && relation == PackageRelation::NONE) {
+        return false;
+    }
+    return !(package.accessible == AccessLevel::INTERNAL && relation != PackageRelation::CHILD &&
+        !IsSuperPackage(pkg.fullPackageName, fullPackageName));
+}
+} // namespace
+
 void ImportManager::CheckImports(const AST::Package& pkg)
 {
     for (auto& file : pkg.files) {
@@ -639,9 +708,7 @@ void ImportManager::CheckImports(const AST::Package& pkg)
                 continue;
             }
             auto relation = GetPackageRelation(pkg.fullPackageName, fullPackageName);
-            if ((package->accessible == AccessLevel::PROTECTED && relation == PackageRelation::NONE) ||
-                (package->accessible == AccessLevel::INTERNAL && relation != PackageRelation::CHILD &&
-                    !IsSuperPackage(pkg.fullPackageName, fullPackageName))) {
+            if (!IsPackageAccessible(pkg, *import, fullPackageName, *package, relation)) {
                 // Report error when the package is not accessible.
                 diag.DiagnoseRefactor(DiagKindRefactor::package_accessibility, range, fullPackageName,
                     GetAccessLevelStr(*package), RelationToString(relation), pkg.fullPackageName);
@@ -662,7 +729,9 @@ void ImportManager::CheckImports(const AST::Package& pkg)
             Utils::EraseIf(decls, [relation](auto it) { return !Modules::IsVisible(*it, relation); });
             if (decls.empty()) {
                 auto& im = import->content;
-                auto nameRange = MakeRange(im.prefixPoses.front(), im.identifier.End());
+                auto nameRange = im.prefixPoses.empty()
+                    ? MakeRange(im.identifier)
+                    : MakeRange(im.prefixPoses.front(), im.identifier.End());
                 diag.DiagnoseRefactor(
                     DiagKindRefactor::package_decl_not_find_in_package, nameRange, im.identifier, fullPackageName);
             }
@@ -676,7 +745,10 @@ void ImportManager::CheckRedefinition(const AST::Package& pkg)
     std::unordered_map<Ptr<File>, std::unordered_map<std::string, Range>> fileImportNamePos;
     for (auto& file : pkg.files) {
         for (auto& import : file->imports) {
-            if (import->IsImportMulti() || import->IsImportAll()) {
+            // Compiler-injected imports bind no name for user code, so they
+            // cannot take part in user-facing import-conflict warnings. Every
+            // other implicit import keeps participating, as on the main branch.
+            if (import->IsImportMulti() || import->IsImportAll() || import->isCompilerInjectedImport) {
                 continue;
             }
             auto& posMap = import->IsReExport() ? pkgImportNamePos : fileImportNamePos[file.get()];
@@ -712,13 +784,26 @@ std::string ImportManager::GeneratePkgDepInfo(const Package& pkg, bool exportCJO
     bool isProduct{true};
     for (auto& file : pkg.files) {
         for (auto& import : file->imports) {
-            if (import->IsImportMulti() || import->TestAttr(Attribute::IMPLICIT_ADD)) {
+            // A compiler-injected import is invisible to user code; its pass
+            // records the package when it is also a runtime link dependency.
+            if (import->IsImportMulti() ||
+                (import->TestAttr(Attribute::IMPLICIT_ADD) && import->implicitDependencyPackage.empty())) {
                 continue;
             }
-            auto names = cjoManager->GetPossibleCjoNames(*import);
-            CJC_ASSERT(!names.empty());
-            std::string longName = FileUtil::ToPackageName(names.front());
-            std::string shortName = FileUtil::ToPackageName(names.back());
+            std::string longName;
+            std::string shortName;
+            if (!import->implicitDependencyPackage.empty()) {
+                // A support import may name a single member; the dependency is
+                // the package, not the member-qualified name. In scan-dependency
+                // mode the package map is not built, so GetPossibleCjoNames
+                // would otherwise shorten the name to a prefix.
+                longName = shortName = import->implicitDependencyPackage;
+            } else {
+                auto names = cjoManager->GetPossibleCjoNames(*import);
+                CJC_ASSERT(!names.empty());
+                longName = FileUtil::ToPackageName(names.front());
+                shortName = FileUtil::ToPackageName(names.back());
+            }
             auto iter = dependencies.find(longName);
             if (iter == dependencies.cend()) {
                 DependencyInfoItem dependInfo{"", "", false, {}};
@@ -930,6 +1015,65 @@ static void CheckPackageSpecsIdentical(DiagnosticEngine& diag, const Package& pk
         DiagForDifferentPackageNames(diag, packageNamePosMap);
     }
 }
+
+/**
+ * --cj-pct: redirect `std.sync` imports to `stdx.unittest.sync`, the
+ * PCT-instrumented mirror of std.sync, by rewriting the prefix paths on
+ * the source AST before import resolution — lookups and checks then see
+ * the target package naturally. Every dotted path rooted at std.sync is
+ * rewritten (members, import-all, package form, subpackages); org-style
+ * `std::sync` names are a different package and never match. Multi-import
+ * specs have only their own prefix rewritten: their items are suffix
+ * paths, already desugared by the parser into full-path specs that pass
+ * through this rewrite themselves, so treating an item as a full package
+ * path would corrupt it. Only this compilation's parsed files pass
+ * through: precompiled packages' imports are untouched. Rewritten specs
+ * are flagged isPctSyncRemapped — the rewrite
+ * is the internal mirror's only approved entry path (see CheckImports).
+ * Returns whether a rewrite happened.
+ */
+// The "std.sync" package root consists of two dotted path segments.
+constexpr size_t PCT_SYNC_ROOT_SEGMENTS = 2;
+
+bool RemapImportContentForPct(AST::ImportContent& content)
+{
+    if (content.prefixPaths.size() >= PCT_SYNC_ROOT_SEGMENTS && content.prefixPaths[0] == "std" &&
+        content.prefixPaths[1] == "sync" && !content.hasDoubleColon) {
+        // Members, import-all and deeper subpackage paths alike: a deeper
+        // import resolves in the mirror too — or fails loudly.
+        content.prefixPaths[0] = "stdx";
+        content.prefixPaths.insert(content.prefixPaths.begin() + 1, "unittest");
+        content.prefixPoses.insert(content.prefixPoses.begin() + 1,
+            content.prefixPoses.empty() ? DEFAULT_POSITION : content.prefixPoses.front());
+        content.prefixDotPoses.insert(content.prefixDotPoses.begin() + 1, DEFAULT_POSITION);
+        return true;
+    }
+    if (content.prefixPaths.size() == 1 && content.prefixPaths[0] == "std" &&
+        content.identifier.Val() == "sync" && !content.hasDoubleColon) {
+        // `import std.sync` (package import): keep the `sync` name segment.
+        content.prefixPaths[0] = "stdx";
+        content.prefixPaths.push_back("unittest");
+        content.prefixPoses.push_back(
+            content.prefixPoses.empty() ? DEFAULT_POSITION : content.prefixPoses.front());
+        content.prefixDotPoses.push_back(DEFAULT_POSITION);
+        return true;
+    }
+    return false;
+}
+
+void RemapPctSyncImports(AST::Package& pkg, const GlobalOptions& globalOptions)
+{
+    if (!globalOptions.enableCjPct) {
+        return;
+    }
+    for (auto& file : pkg.files) {
+        for (auto& import : file->imports) {
+            if (RemapImportContentForPct(import->content)) {
+                import->isPctSyncRemapped = true;
+            }
+        }
+    }
+}
 } // namespace
 
 bool ImportManager::BuildIndex(
@@ -943,6 +1087,11 @@ bool ImportManager::BuildIndex(
     } else {
         ClearCachesForRebuild();
     }
+    // Runs on both the initial and the incremental/LSP path: injection is
+    // idempotent, so a rebuild does not duplicate the imports. It must run
+    // after the search path is refreshed, because availability is checked
+    // against it.
+    AddArkTSInteropImports(packages);
     Utils::ProfileRecorder::Start("BuildIndex", "AddImplicitImports");
     for (auto pkg : packages) {
         if (pkg->HasFtrDirective()) {
@@ -953,6 +1102,7 @@ bool ImportManager::BuildIndex(
             pkg->fullPackageName = pkg->fullPackageName + SourceManager::testPkgSuffix;
         }
         AddImplicitImports(*pkg, globalOptions);
+        RemapPctSyncImports(*pkg, globalOptions);
         cjoManager->AddSourcePackage(*pkg);
     }
     Utils::ProfileRecorder::Stop("BuildIndex", "AddImplicitImports");
@@ -1142,11 +1292,13 @@ void ImportManager::AddImportedDeclsForSourcePackage(const AST::Package& pkg)
 void ImportManager::AddImportedDeclsForFile(const Package& pkg, const File& file)
 {
     for (auto& import : file.imports) {
-        auto& declMap = import->IsReExport() ? importedDeclsMap : fileImportedDeclsMap[file.fileHash];
         CJC_NULLPTR_CHECK(import);
-        if (import->IsImportMulti()) {
+        // A compiler-injected import must not bind any name for user code:
+        // generated references are pre-bound by their pass.
+        if (import->IsImportMulti() || import->hidesFromNameLookup) {
             continue;
         }
+        auto& declMap = import->IsReExport() ? importedDeclsMap : fileImportedDeclsMap[file.fileHash];
         auto fullPackageName = cjoManager->GetPackageNameByImport(*import);
         auto pkgDecl = cjoManager->GetPackageDecl(fullPackageName);
         if (fullPackageName.empty() || !pkgDecl) {
@@ -1334,8 +1486,8 @@ Ptr<Decl> ImportManager::GetImportedDecl(const std::string& fullPackageName, con
 {
     auto& decls = cjoManager->GetPackageMembersByName(fullPackageName, name);
     if (decls.empty()) {
-        auto decl = cjoManager->GetImplicitPackageMembersByName(fullPackageName, name);
-        return decl;
+        auto& implicits = cjoManager->GetImplicitPackageMembersByName(fullPackageName, name);
+        return implicits.empty() ? nullptr : *implicits.begin();
     }
     return *decls.begin();
 }
@@ -1458,7 +1610,7 @@ bool ImportManager::IsExtendAllUpperBoundsImported(
             CJC_NULLPTR_CHECK(ub);
             if (!IsTypeAccessible(file, *ub)) {
                 areAllUpperBoundsImported = false;
-                upperboundsNotImported.emplace(ub->GetTy()->String());
+                upperboundsNotImported.emplace(ub->GetTy().String());
                 break;
             }
         }
@@ -1512,7 +1664,7 @@ bool ImportManager::IsExtendAccessible(
     // For direct extension, all upperbound (if any) need to be imported.
     // For interface extension, all upperbound (if any) and at lest one interface need to be imported.
     if (!isExtendedTypeAccessible) {
-        AddNoteForExtendExportDiag(builder, MakeRange(ed.begin, ed.end), ed.extendedType->GetTy()->String());
+        AddNoteForExtendExportDiag(builder, MakeRange(ed.begin, ed.end), ed.extendedType->GetTy().String());
     }
     bool isExtendImported = areAllUpperBoundsImported && hasAnyInterfacesImported && isExtendedTypeAccessible;
     return ed.IsExportedDecl() && isExtendImported;
@@ -1549,7 +1701,7 @@ bool ImportManager::IsExtendMemberImported(
         extendedDecl ? extend->fullPackageName == extendedDecl->fullPackageName : extend->fullPackageName == "std.core";
     if (isInSamePkg) {
         if (!IsTypeAccessible(file, *extend->extendedType)) {
-            AddNoteForExtendExportDiag(builder, MakeRange(extend->begin, extend->end), extend->GetTy()->String());
+            AddNoteForExtendExportDiag(builder, MakeRange(extend->begin, extend->end), extend->GetTy().String());
             return false;
         }
         return true;
@@ -1559,7 +1711,7 @@ bool ImportManager::IsExtendMemberImported(
         if (auto implInterface = FindImplmentInterface(file, member, super)) {
             if (!IsTypeAccessible(file, *implInterface)) {
                 AddNoteForExtendExportDiag(
-                    builder, MakeRange(extend->begin, extend->end), implInterface->GetTy()->String());
+                    builder, MakeRange(extend->begin, extend->end), implInterface->GetTy().String());
                 return false;
             }
             return true;
@@ -1599,6 +1751,15 @@ bool ImportManager::IsExtendMemberAccessible(
     }
 
     return IsExtendMemberImported(extend, file, member, builder);
+}
+
+ImportManager::ImportManager(DiagnosticEngine& d, TypeManager& typeManager, const GlobalOptions& opts)
+    : diag(d), opts(opts), typeManager(typeManager)
+{
+    cjoManager = MakeOwned<CjoManager>(CjoManager::Config{diag, typeManager, opts, importSrcCode});
+    CJC_NULLPTR_CHECK(cjoManager);
+    dependencyGraph = MakeOwned<DependencyGraph>(*cjoManager);
+    CJC_NULLPTR_CHECK(dependencyGraph);
 }
 
 ImportManager::~ImportManager()
